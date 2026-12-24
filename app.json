@@ -1,0 +1,2 @@
+{"id": "surround", "name": "Surround", "version": 6, "exec": "bin/surround", "icon": "data/icon.png", "protocol": "g80app/1",
+ "service": {"exec": "bin/surround-service"}, "min_free_mb": 1, "order": 6, "lang": ["en"]}

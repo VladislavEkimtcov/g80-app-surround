@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  # dry run: the same build, tests and package, uploaded as a run artifact (no tag, no release)
+  workflow_dispatch:
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      G80_PLATFORM: ${{ github.workspace }}/g80-platform
+      G80_SAFETY: ${{ github.workspace }}/g80-safety
+    steps:
+      - name: Checkout app
+        uses: actions/checkout@v4
+
+      - name: Check tag matches VERSION
+        if: github.event_name == 'push'
+        run: |
+          tag="${GITHUB_REF_NAME:-${GITHUB_REF#refs/tags/}}"
+          expected="v$(tr -d '[:space:]' < VERSION)"
+          if [ "$tag" != "$expected" ]; then
+            echo "error: tag '$tag' does not match VERSION ('$expected')" >&2
+            exit 1
+          fi
+
+      - name: Checkout g80-platform
+        uses: actions/checkout@v4
+        with:
+          repository: VladislavEkimtcov/g80-platform
+          path: g80-platform
+
+      - name: Checkout g80-safety
+        uses: actions/checkout@v4
+        with:
+          repository: VladislavEkimtcov/g80-safety
+          path: g80-safety
+
+      - name: Install build dependencies
+        run: |
+          brew install llvm lld ffmpeg
+
+      - name: Cache sysroot debs
+        uses: actions/cache@v4
+        with:
+          path: g80-platform/tools/sysroot/build/debs
+          key: ${{ runner.os }}-sysroot-debs-${{ hashFiles('g80-platform/tools/sysroot/precise_i386.tsv') }}
+
+      - name: Build g80-platform
+        run: ./g80-platform/build.sh
+
+      - name: Run tests
+        run: ./test.sh
+
+      - name: Package
+        run: ./package.sh
+
+      - name: Upload package (dry run)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: g80pkg
+          path: dist/*.g80pkg
+
+      - name: Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.g80pkg

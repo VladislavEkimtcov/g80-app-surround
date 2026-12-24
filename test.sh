@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+# test.sh: the player's tests, then the UI headless with a small library and a stand-in player (screenshots in
+# build/host/surround/screens/run), then the target build. LIB=<folder> uses another library, for the pictures.
+set -euo pipefail
+D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export G80_PLATFORM="${G80_PLATFORM:-$D/../g80-platform}"
+B="$D/build/host/surround"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+exec 3<&-
+echo "== player"
+mkdir -p "$D/build"
+python3 -W ignore "$D/tests/test_surroundd.py" >"$D/build/player.log" 2>&1 & PLAYER=$!        # 12 s, beside the rest
+"$D/build.sh" host >/dev/null
+T="$B/screens"; rm -rf "$T"; mkdir -p "$T/app" "$T/lib"
+L="${LIB:-$T/lib}"
+if [ -z "${LIB:-}" ]; then
+    for i in 1 2 3; do mkdir "$L/Artist $i - Album $i"; for n in 01 02 03 04 05 06 07 08; do echo x > "$L/Artist $i - Album $i/$n Song $i.$n.ac3"; done; done
+    echo x > "$L/Artist 3 - Album 3/09 Disc song.dts"
+    printf '{"artist":"The Artist 2","album":"Album \\"2\\"","year":1999,"genre":"Rock","tracks":[{"title":"One","file":"01 Song 2.01.ac3","secs":200},{"title":"Two","file":"../x.ac3"},{"title":"Three","file":"03 Song 2.03.ac3","secs":61}]}' > "$L/Artist 2 - Album 2/album.json"
+    mkdir "$L/empty"; echo '{broken' > "$L/Artist 1 - Album 1/album.json"
+fi
+export G80_LOG_DIR="$T/log" G80_SURROUND_FAKE=1
+run() {   # run NAME < script
+    cat > "$T/$1.txt"
+    G80_HEADLESS="$T/run/$1" G80_SCRIPT="$T/$1.txt" G80_APP_DIR="$T/app" G80_DATA_DIR="$T/data" G80_SURROUND_ROOT="$L" "$B/surround" || fail "$1: exit $?"
+}
+echo "== browse, sound check, play"
+run a <<'S'
+parked 0
+shot 00_safety
+parked 1
+wait 300
+shot 01_main
+key down press
+key push press
+wait 1500
+shot 02_flow
+key jog press 2
+wait 90
+shot 03_flow_moving
+wait 1500
+shot 04_flow_end
+key push press
+wait 300
+shot 05_tracks
+key jog press 1
+key push press
+expect-title check 0 flag 0
+shot 06_check_volume
+key push press
+wait 1000
+shot 07_check_listen
+wait 8000
+shot 08_check_question
+key jog press 1
+key push press
+expect-title check 0 stereo 0
+key push press
+wait 9000
+key push press
+wait 200
+shot 09_check_stereo_works
+key back press
+key back press
+key back press
+key back press
+key back press
+S
+grep -q '"ac3": 3' "$T/data/surround.json" || fail "the stereo answer is not kept"
+rm -rf "$T/data"
+run b <<'S'
+parked 1
+key jog press 2
+key push press
+wait 500
+shot 10_albums
+key push press
+key push press
+key push press
+wait 9000
+key push press
+wait 200
+shot 11_check_surround_works
+key push press
+wait 65000
+shot 12_now
+key jog press 2
+key push press
+key jog press 1
+key push press
+wait 300
+shot 13_now_shuffle_repeat
+tap 1000 400
+wait 300
+shot 14_now_seek
+key right press
+wait 300
+shot 15_next
+key jog press -3
+key push press
+wait 300
+shot 16_paused
+key back press
+key back press
+wait 300
+shot 17_albums_now
+key back press
+wait 300
+shot 18_main_now
+key jog press 2
+key push press
+wait 500
+shot 19_songs
+key jog press 9
+wait 500
+shot 20_songs_down
+key back press
+key jog press 9
+key push press
+shot 21_settings
+key back press
+key jog press -3
+key push press
+wait 500
+shot 22_artists
+key back press
+key back press
+S
+grep -q '"ac3": 1, "dts": 0' "$T/data/surround.json" || fail "the surround answer is not kept"
+tail -1 "$T/run/b/proto.txt" | grep -q '^back-unhandled' || fail "BACK must end in back-unhandled"
+echo "== the bubble: above the controls, gone with the next touch, which still works"
+G80_SURROUND_SAY=other run n <<'S'
+parked 1
+key jog press 2
+key push press
+key push press
+key push press
+wait 1500
+tap 1000 400
+wait 300
+shot 43_bubble
+tap 719 548
+wait 300
+shot 44_bubble_gone_paused
+key back press
+key back press
+key back press
+key back press
+S
+echo "== the car's sound test has answered already"
+rm -rf "$T/data"; mkdir -p "$T/x29/x29_20261223_100000" "$T/x29/x30_20261223_100000"
+printf 'ref=all\nac3_flag=each\n' > "$T/x29/x29_20261223_100000/routes.txt"          # an older run does not count
+printf 'ref=all\nac3_flag=noise\nac3_raw=each (car switched to 0x11)\ndts_flag=no-answer\nunit_ac3=each\n' > "$T/x29/x30_20261223_100000/routes.txt"
+export G80_SURROUND_X29="$T/x29/*/routes.txt"
+run d <<'S'
+parked 1
+key jog press 2
+key push press
+key push press
+key push press
+wait 1500
+shot 24_plays_without_check
+key back press
+key back press
+key back press
+key back press
+S
+unset G80_SURROUND_X29
+grep -q '"ac3": 2, "dts": 0' "$T/data/surround.json" || fail "the sound test's answer is not used"
+echo "== search"
+mkdir -p "$T/find"
+album() { mkdir -p "$T/find/$1"; echo x > "$T/find/$1/01 a.ac3"; printf '{"artist":"%s","album":"%s","tracks":[{"title":"%s","file":"01 a.ac3"}]}' "$2" "$3" "$4" > "$T/find/$1/album.json"; }
+album 1 R.E.M. Up "Don't Stop"; album 2 Jay-Z "Black Album" "One"; album 3 AC/DC "Back in Black" "Two"; album 4 "Beyoncé" "Four" "Three"; album 5 "Pink Floyd" "The Wall" "Hey You"
+"$D/build.sh" tests >/dev/null
+"$B/t_search" "$T/find" || fail "search"
+run s <<'S'
+parked 1
+wait 200
+key push press
+expect-title search 0
+shot 25_search_empty
+tap 1160 233
+tap 1010 453
+tap 716 233
+wait 200
+shot 26_search_one
+tap 1227 125
+tap 600 563
+wait 200
+shot 27_search_123
+tap 641 233
+wait 200
+shot 28_search_num
+tap 600 563
+tap 1227 125
+tap 604 343
+tap 789 233
+tap 863 233
+wait 200
+shot 29_search_art
+tap 1180 563
+wait 200
+shot 30_search_results_focus
+key push press
+expect-title tracks 0
+key back press
+expect-title search ART 0
+tap 1196 453
+wait 200
+shot 31_search_bs
+tap 1196 453
+tap 1196 453
+tap 640 453
+tap 640 453
+wait 200
+shot 32_search_nomatch
+key back press
+expect-title main 0
+key back press
+S
+echo "== search with the dial alone, as on the factory keypad"
+run k <<'S'
+parked 1
+wait 200
+key push press
+expect-title search 0
+key jog press 9
+key push press
+expect-title search P 0
+key jog press 1
+key push press
+expect-title search PA 0
+key jog press -10
+key push press
+expect-title search PAQ 0
+key jog press 26
+wait 100
+shot 33_dial_backspace
+key push press
+expect-title search PA 0
+key jog press 2
+key push press
+key jog press -1
+key push press
+key jog press -27
+key push press
+expect-title search PA 1 0
+key jog press -1
+wait 100
+shot 34_dial_round_to_clear
+key push press
+expect-title search 0
+key jog press -2
+key push press
+key jog press -16
+key push press
+expect-title search A 0
+key jog press -12
+wait 100
+shot 35_dial_results
+key push press
+wait 100
+shot 36_dial_in_results
+key push press
+expect-title tracks 0
+key back press
+expect-title search A 0
+key right press
+key left press
+key back press
+key back press
+S
+echo "== side menu, Cover Flow from files"
+F="$T/flow"; mkdir -p "$F"
+for i in 1 2 3 4 5 6 7 8 9; do mkdir "$F/$i"; echo x > "$F/$i/01 a.ac3"; ffmpeg -v error -f lavfi -i "testsrc2=size=400x400,hue=h=$((i * 40))" -frames:v 1 "$F/$i/cover.jpg"; done
+"$D/build.sh" flowgen
+"$B/flowgen" "$F"/[1-7] >/dev/null; echo x >> "$F/7/cover.jpg"                      # 7: the file is of another cover; 8, 9: none
+rm -rf "$T/data" "$T/log"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+L="$F"; run m <<'S'
+parked 1
+wait 800
+key menu press
+expect-title menu 0 of 3
+shot 38_menu
+key jog press 1
+key push press
+expect-title menu 1 of 3
+key menu press
+expect-title main 0
+key jog press 1
+key push press
+expect-title flow 0
+wait 200
+key jog press 2
+wait 80
+shot 39_flow_turning
+wait 1000
+shot 40_flow
+key jog press 9
+wait 6000
+expect-title flow 8
+shot 41_flow_made_here
+key push press
+key push press
+wait 300
+tap 1230 36
+expect-title menu 0 of 7
+shot 42_menu_playing
+key jog press 9
+expect-title menu 6 of 7
+key push press
+wait 300
+key menu press
+expect-title menu 0 of 6
+tap 300 300
+key back press
+key back press
+key back press
+key back press
+S
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["resume"] == 0 and d["song"].endswith("/9/01 a.ac3")' "$T/data/surround.json" || fail "surround.json: $(cat -v "$T/data/surround.json")"
+grep -h 'cover flow:' "$T"/log/* || fail "no Cover Flow report"
+echo "== no music"
+L="$T/none"; run c <<'S'
+parked 1
+wait 200
+shot 23_no_music
+key back press
+S
+echo "== player: the result"
+wait $PLAYER || { cat "$D/build/player.log"; fail "tests/test_surroundd.py"; }
+echo "== target build"
+"$D/build.sh" target
+echo "test.sh: all passed"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# tests/emulator_apps.sh share: an app "speaker" whose service asks the launcher for the sound, as the test tells it (say.py)
+export G80_HEADLESS=/rw_data/tmp/speaker; mkdir -p $G80_HEADLESS
+exec /usr/bin/python $G80_APP_DIR/bin/say.py

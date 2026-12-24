@@ -1,0 +1,166 @@
+#!/bin/bash
+# Emulator E2E, the owner's way: the real launcher, the real UISM and AppSettings. Surround from its tile, Cover Flow's speed, the side menu's Sound
+# Settings and BACK, then the power goes while music plays: after the boot the song goes on by itself.
+#   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
+#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [cut]       pictures and logs: build/apps_e2e/
+# share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
+# The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
+set -u
+D=$(cd "$(dirname "$0")/.." && pwd); P="${G80_PLATFORM:-$D/../g80-platform}"; export G80_INSTANCE=${G80_INSTANCE:-1}
+[ "$G80_INSTANCE" = 1 ] || { echo "instance 1 only" >&2; exit 2; }
+emu="$P/emulator/g80emu"; W=http://127.0.0.1:8080; EV="$D/build/apps_e2e"; mkdir -p "$EV"; CARD="$EV/card.img"
+BAD=0; ok() { echo "  PASS $*"; }; bad() { echo "  FAIL $*"; BAD=$((BAD + 1)); }
+gx() { "$emu" exec "$1" "${2:-30}" 2>/dev/null | tr -d '\r'; }
+until_guest() { local end=$((SECONDS + $1)); while :; do gx "n=0; while [ \$n -lt 12 ]; do if { $2; } >/dev/null 2>&1; then echo GOT; break; fi; sleep 0.3; n=\$((n + 1)); done" 12 | grep -q '^GOT' && return 0; [ $SECONDS -lt $end ] || return 1; done; }
+key() { curl -s -XPOST "$W/api/key" -d "{\"id\":\"$1\",\"action\":\"tap\"}" >/dev/null; sleep "${2:-1}"; }
+jog() { curl -s -XPOST "$W/api/jog" -d "{\"dial\":\"ccp\",\"steps\":$1}" >/dev/null; sleep "${2:-1.5}"; }
+tap() { curl -s -XPOST "$W/api/touch" -d "{\"x\":$1,\"y\":$2,\"action\":\"down\"}" >/dev/null; sleep 0.12; curl -s -XPOST "$W/api/touch" -d "{\"x\":$1,\"y\":$2,\"action\":\"up\"}" >/dev/null; }
+shot() { sleep 0.5; "$emu" shot "$EV/$1.png" >/dev/null 2>&1; }
+L=/log_data/log/log.log; LL=/usr_data/g80/log/launcher.log; DOC=/navi/Documents/surround; E=/rw_data/tmp/g80svc-surround.err
+SRC="grep -a 'MW to Micom(6) *: *01 10 00 02' $L | tail -1"
+lines() { gx "wc -l < $1" | tr -dc 0-9; }
+apps() {   # Apps in front, on its grid or in the app that was open
+    local s i; for i in 1 2 3; do key ccp_home 3; s=$(lines /usr_data/g80/log/shell.log); tap 365 240
+        until_guest 6 "tail -n +$((s + 1)) /usr_data/g80/log/shell.log | grep -q 'FG response sent'" && return 0; done; return 1; }
+
+open_tile() {   # id, what the launcher's log says then. From the grid; a lost step of the dial opens another tile: BACK and again
+    local n s1 i; n=$(gx "grep scan: $LL | tail -1" | sed 's/.*apps (\(.*\) ).*/\1/' | tr ' ' '\n' | grep -v '^$' | grep -n -x "$1" | cut -d: -f1)
+    for i in 1 2 3; do
+        s1=$(lines $LL); jog -12 3; [ "${n:-1}" -gt 1 ] && jog $((n - 1)); key ccp_push 1
+        until_guest 8 "tail -n +$((s1 + 1)) $LL | grep -q '$2'" && return 0; key ccp_back 1; apps
+    done; return 1; }
+
+menu() {
+    echo "== the card: Surround with ten albums"
+    local t; t=$(mktemp -d); mkdir -p "$t/S" "$t/D"
+    for i in 0 1 2 3 4 5 6 7 8 9; do mkdir "$t/S/Band $i - Record $i"; for k in 1 2; do for _ in $(seq 25); do cat "$D/data/check.ac3"; done > "$t/S/Band $i - Record $i/0$k Song $i.$k.ac3"; done
+        ffmpeg -v error -f lavfi -i "testsrc2=size=400x400,hue=h=$((i * 36))" -frames:v 1 "$t/S/Band $i - Record $i/cover.jpg"; done
+    "$D/build.sh" flowgen; "$D/build/host/surround/flowgen" "$t"/S/* >/dev/null
+    echo '{"ac3": 3, "dts": 3}' > "$t/D/surround.json"
+    sed 's/^exec/export G80_SURROUND_DEV=plughw:0,0\nexec/' "$D/surround_service.sh" > "$t/surround-service"
+    "$emu" sd eject >/dev/null 2>&1; cp "$P/build/e2e/kept_card.img" "$CARD"
+    export MTOOLS_SKIP_CHECK=1; local I="$CARD@@1M"
+    mmd -D s -i "$I" ::/Surround ::/Documents ::/Documents/surround 2>/dev/null; mcopy -s -o -i "$I" "$t"/S/* ::/Surround/ && mcopy -o -i "$I" "$t/D/surround.json" ::/Documents/surround/ \
+        && mcopy -o -i "$I" "$t/surround-service" ::/g80apps/surround/bin/surround-service || { bad "the card image"; return; }
+    mmd -D s -i "$I" ::/g80apps/speaker ::/g80apps/speaker/bin 2>/dev/null; printf '#!/bin/sh\nexec sleep 3600\n' > "$t/app"
+    echo '{"id":"speaker","name":"Speaker","version":1,"exec":"bin/app","protocol":"none","order":90,"service":{"exec":"bin/service"}}' > "$t/app.json"
+    mcopy -o -i "$I" "$t/app.json" ::/g80apps/speaker/ && mcopy -o -i "$I" "$t/app" "$D/tests/speaker/service" "$D"/tests/speaker/{channel,old_snd}.py ::/g80apps/speaker/bin/ \
+        && mcopy -o -i "$I" "$P/core/launcher/testapps/tsvc_say.py" ::/g80apps/speaker/bin/say.py || { bad "the speaker"; return; }
+    for f in surround; do mcopy -o -i "$I" "$D/build/surround/bin/$f" ::/g80apps/surround/bin/; done
+    mcopy -o -i "$I" "$D"/{surroundd,sr_keep,sr_car}.py ::/g80apps/surround/lib/; mcopy -o -i "$I" "$D"/vendor/*.py ::/g80apps/surround/lib/vendor/
+    # CarPlay as it is in its repository now (its build.sh was run), when the installed one is older
+    [ -d "$D/../g80-app-carplay/build/carplay/lib" ] && { mcopy -s -o -i "$I" "$D"/../g80-app-carplay/build/carplay/{bin,lib} ::/g80apps/carplay/ || { bad "CarPlay's files"; return; }; }
+    mdir -i "$I" ::/Surround | tail -3; rm -rf "$t"
+    local s0; s0=$(lines $LL); sleep 3; "$emu" sd insert "$CARD" >/dev/null 2>&1
+    until_guest 40 "tail -n +$((s0 + 1)) $LL | grep -q 'scan:.*surround'" && ok "the launcher lists Surround" || { bad "no scan: $(gx "tail -5 $LL")"; return; }
+    sleep 4; key ccp_home 2; key ccp_home 2
+    echo "== from its tile"
+    apps && ok "Apps in front" || bad "Apps does not come"; shot 1_grid
+    gx "grep -a ' popup [0-9]' $LL | tail -1" | grep -q 'popup 26 shown' && key ccp_push 2
+    open_tile surround 'ready surround after' && ok "Surround opens" || bad "it did not open: $(gx "tail -5 $LL")"
+    sleep 3; shot 2_main; key ccp_push 1.5                           # "I'm a passenger"
+    jog 1; key ccp_push 3; shot 3_flow                               # Search, Cover Flow, Albums ...
+    jog 4 2; jog -3 2; jog 6 2; jog -7 2; jog 1 2; shot 4_flow; key ccp_back 1
+    gx "grep -h 'cover flow:' $DOC/app-surround.log | tail -1" | tee "$EV/flow.txt"; grep -q 'cover flow' "$EV/flow.txt" && ok "Cover Flow measured" || bad "no Cover Flow report"
+    jog 1; key ccp_push 2; key ccp_push 2; key ccp_push 4
+    until_guest 60 "$SRC | grep -q ' 61 '" && ok "a song plays (source 0x61)" || bad "no music: $(gx "$SRC; cat $DOC/app-surround.log | tail -n 4")"
+    until_guest 30 "grep -a -q play $DOC/resume.place" && ok "the place is on the card" || bad "no place: $(gx "ls -l $DOC; grep surround $LL | tail -8")"
+    shot 5_now
+    echo "== the side menu"
+    key ccp_menu 1.5; shot 6_menu
+    s0=$(lines $L); key ccp_push 4; shot 7_sound
+    gx "tail -n +$((s0 + 1)) $L | grep -a -iE 'AppSettings|SETTINGS_SOUND|SOFT_SETTINGS|cmd *: *221' | head -12" | tee "$EV/sound.txt"
+    [ -s "$EV/sound.txt" ] && ok "the car's settings answer (picture 7)" || bad "nothing in the log: $(gx "grep 'surround' $LL | tail -5")"
+    s0=$(lines /usr_data/g80/log/shell.log); key ccp_back 1; until_guest 40 "tail -n +$((s0 + 1)) /usr_data/g80/log/shell.log | grep -q 'FG response'"; shot 8_back
+    gx "grep -E 'FG response sent|BG request' /usr_data/g80/log/shell.log | tail -1" | grep -q 'FG response' && ok "BACK returns to Apps (picture 8)" || bad "BACK does not return: $(gx "tail -4 /usr_data/g80/log/shell.log")"
+    gx "$SRC" | grep -q ' 61 ' && ok "the music went on" || bad "the source changed: $(gx "$SRC")"
+}
+
+SP=/rw_data/tmp/speaker
+say() { gx "n=1; while [ -e $SP/c\$n ] || [ -e $SP/d\$n ]; do n=\$((n + 1)); done; echo '$1' > $SP/t; mv $SP/t $SP/c\$n"; }
+heard() { until_guest "${2:-6}" "tail -n +$((R0 + 1)) $SP/recv.txt | grep -q '$1'"; }
+r0() { R0=$(lines $SP/recv.txt); R0=${R0:-0}; }
+since() { gx "tail -n +$(($1 + 1)) $2"; }
+sent() { since "$1" $L | grep -a -o 'MW to Micom(6) *: *01 1[02] 00 02 .. ..' | sed 's/.*: *//' | tr '\n' ',' ; }
+
+cp_pid() { gx "grep 'open carplay' $LL | tail -1" | sed -n 's/.* pid \([0-9]*\).*/\1/p'; }
+plays() { until_guest "${1:-10}" "$SRC | grep -q ' 61 '"; }
+now_playing() {   # opens Surround on Now Playing
+    apps; open_tile surround 'ready surround after' || return 1
+    sleep 2; key ccp_push 1.5; jog -9 1.5; jog 1; key ccp_push 2; }        # "I'm a passenger"; Search, Now Playing
+
+share() {
+    local l0 e0 pid
+    if ! plays 1; then echo "== music"; now_playing; plays 4 || key ccp_push 2; plays 20 && ok "a song plays" || bad "no music: $(gx "tail -5 $E")"; fi
+    echo "== a direction over Surround's music, from an app that does not ask (CarPlay up to 1.7.1)"
+    gx "$SRC" | grep -q ' 61 ' || { bad "Surround does not play"; return; }
+    l0=$(lines $L); gx "/usr/bin/python /navi/g80apps/speaker/bin/channel.py 3 old" 20 >/dev/null; sleep 2
+    sent "$l0" | tee "$EV/direction.txt"; echo
+    grep -q '01 12 00 02 2a 01,01 12 00 02 2a 00,01 10 00 02 61 00,$' "$EV/direction.txt" && ok "the channel closes, then Surround's source again, once" || bad "not sent as expected"
+
+    echo "== CarPlay beside Surround"
+    apps; key ccp_back 1; key ccp_back 1; key ccp_back 1; key ccp_back 1
+    until_guest 5 "tail -4 $LL | grep -q 'closed surround'"; gx "$SRC" | grep -q ' 61 ' && ok "BACK leaves Surround, the music goes on" || bad "no music after BACK: $(gx "tail -4 $LL")"
+    apps; open_tile carplay 'ready carplay after' && ok "CarPlay opens" || bad "CarPlay does not open: $(gx "tail -5 $LL")"
+    sleep 2; key ccp_back 2; pid=$(cp_pid); l0=$(lines $LL)
+    open_tile surround 'ready surround after' && ok "Surround opens" || bad "Surround does not open: $(gx "tail -5 $LL")"
+    since "$l0" $LL | grep 'side:' | tee "$EV/side.txt"
+    grep -q 'carplay runs on beside' "$EV/side.txt" && ok "CarPlay runs on beside it" || bad "CarPlay was closed: $(since "$l0" $LL | tail -5)"
+    [ -n "$pid" ] && gx "[ -d /proc/$pid ] && echo YES" | grep -q YES && [ "$(cp_pid)" = "$pid" ] && ok "the same process ($pid)" || bad "another process than $pid"
+    shot 10_surround_beside; key hu_home 2; apps; shot 11_apps_again
+    l0=$(lines $LL); key ccp_back 1; key ccp_back 1; key ccp_back 1
+    until_guest 5 "tail -n +$((l0 + 1)) $LL | grep -q 'side: carplay is the parked app again'" && ok "Surround closed: CarPlay is the parked app again" || bad "$(since "$l0" $LL)"
+    open_tile carplay 'unpark carplay' && ok "its tile brings it back" || bad "no unpark: $(gx "tail -5 $LL")"; shot 12_carplay_again
+    key ccp_back 2; now_playing; shot 12b_now
+
+    echo "== an app that asks: it speaks"
+    until_guest 5 "[ -e $SP/pid.txt ]" || { bad "the speaker's service does not run: $(gx "grep speaker $LL | tail -5")"; return; }
+    gx "cat $SP/env.txt" | grep -q 1 && ok "the launcher shares out the sound" || bad "no G80_AUDIO"
+    r0; l0=$(lines $L); e0=$(lines $LL); say 'audio want speech'; heard 'audio yes speech other' && ok "asked, and Surround made room" || bad "no answer: $(gx "tail -3 $SP/recv.txt; tail -4 $LL")"
+    gx "/usr/bin/python /navi/g80apps/speaker/bin/channel.py 3" 20 >/dev/null; say 'audio done voice'; sleep 2.5
+    sent "$l0" | tee "$EV/speech.txt"; echo; grep -q '01 12 00 02 00 01,01 12 00 02 00 00,01 10 00 02 61 00,$' "$EV/speech.txt" && ok "afterwards the source again, once" || bad "not sent as expected"
+    since "$e0" $LL | grep audio: | tee -a "$EV/speech.txt"
+
+    echo "== it plays: the driver chose it"
+    r0; l0=$(lines $L); say 'audio want music auto'; heard 'audio no music busy' && ok "by itself it does not get the sound" || bad "auto"
+    say 'audio want music driver'; heard 'audio yes music' 8 && ok "for the driver it does" || bad "no answer: $(gx "tail -3 $SP/recv.txt; tail -4 $LL")"
+    sent "$l0"; echo; gx "$SRC" | grep -q ' 61 ' && bad "Surround kept the source" || ok "the car's own source was given back first"
+    gx "pgrep aplay" | grep -q . && bad "Surround's player still runs" || ok "nobody holds the sound device"
+    sleep 1; shot 13_another_app; since "$e0" $LL | grep audio: | tail -4
+    say 'audio done music end'; sleep 1; key ccp_push 2
+    until_guest 10 "$SRC | grep -q ' 61 '" && ok "play in Surround: it is back" || bad "no music: $(gx "$SRC; tail -4 $LL; tail -5 $E")"; shot 14_back
+
+    echo "== crashes"
+    e0=$(lines $LL); r0; say 'audio want talk'; heard 'audio yes talk other' || bad "no talk"; gx 'kill -9 $(cat '$SP'/pid.txt)'
+    until_guest 6 "tail -n +$((e0 + 1)) $LL | grep -q 'audio: go surround'" && ok "the speaker dies: the music goes on" || bad "$(since "$e0" $LL | tail -6)"
+    until_guest 20 "tail -n +$((e0 + 1)) $LL | grep -q 'service speaker: start'"; sleep 1
+    e0=$(lines $LL); l0=$(lines $L); r0; gx 'kill -9 $(pgrep -f surroundd.py | head -1)'; sleep 2.5
+    sent "$l0"; echo; gx "$SRC" | grep -q ' 61 ' && bad "the source is still Surround's" || ok "Surround's service dies: the car's own source is back"
+    say 'audio want music driver'; heard 'audio yes music' && ok "and the next app gets the sound" || bad "$(since "$e0" $LL | tail -6)"; say 'audio done music'
+    until_guest 20 "tail -n +$((e0 + 1)) $LL | grep -q 'service surround: start'" && ok "the service is there again" || bad "$(since "$e0" $LL | tail -6)"
+    sleep 3; key ccp_push 5; gx "$SRC" | grep -q ' 61 ' && ok "and plays when asked" || bad "no music: $(gx "tail -5 $E")"; shot 15_after_crash
+
+    echo "== the card is pulled with all of them running"
+    l0=$(lines $L); "$emu" sd eject >/dev/null 2>&1; sleep 4; sent "$l0"; echo
+    gx "$SRC" | grep -q ' 61 ' && bad "the source is still Surround's" || ok "the car's own source is back"
+    gx "ps -eo args | grep -E '^[^ ]*(python|sh|aplay|bin/)[^ ]* .*(g80apps|cp_snd)|bin/(carplay|surround)$' | grep -v grep" | tee "$EV/left.txt"; [ -s "$EV/left.txt" ] && bad "left running" || ok "nothing of the card runs any more"
+    gx 'grep -c " /navi " /proc/mounts' | grep -q '^0' && ok "the card is unmounted" || bad "still mounted"
+    "$emu" sd insert "$CARD" >/dev/null 2>&1
+}
+
+cut_power() {
+    echo "== the power goes while music plays"
+    sleep 12; gx "strings $DOC/resume.place" | cut -c1-60 | tee "$EV/place.txt"
+    local b b1 t0; b=$(gx 'cat /proc/sys/kernel/random/boot_id'); echo system_reset | nc -w 1 127.0.0.1 4556 >/dev/null; t0=$SECONDS
+    while [ $((SECONDS - t0)) -lt 240 ]; do sleep 3; b1=$(gx 'cat /proc/sys/kernel/random/boot_id' 8 | grep -E '^[0-9a-f-]{36}$'); [ -n "$b1" ] && [ "$b1" != "$b" ] && break; done
+    [ -n "$b1" ] && [ "$b1" != "$b" ] && ok "a new boot after $((SECONDS - t0)) s" || { bad "no new boot"; return; }
+    until_guest 200 "grep -a -q 'going on by itself: over' $E" && ok "the service goes on" || bad "nothing from the service: $(gx "cat $E")"
+    until_guest 60 "$SRC | grep -q ' 61 '" && ok "the music goes on by itself, $((SECONDS - t0)) s after the cut" || bad "no music: $(gx "$SRC")"
+    gx "cat $E; $SRC; cut -d' ' -f1 /proc/uptime" | tee "$EV/resume.txt"
+    apps; sleep 2; shot 9_after_boot
+}
+"$emu" status | grep -q '^running' || { echo "the unit does not run" >&2; exit 2; }
+if ! curl -s -o /dev/null "$W/api/status"; then "$emu" web --port 8080 > "$EV/web.txt" 2>&1 & w=$!; trap 'pkill -P $w; kill $w' EXIT; sleep 3; fi
+[ $# -gt 0 ] || set -- menu share
+for x in "$@"; do case $x in menu) menu ;; share) share ;; cut) cut_power ;; esac; done
+echo "RESULT $BAD failed"; [ $BAD = 0 ]

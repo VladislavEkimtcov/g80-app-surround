@@ -1,0 +1,17 @@
+# Open
+
+- **Car, 0.4.0:** "SiriusXM" by voice over our music gets the sound; a cancelled command gives ours back; `sound_log.txt` on the card says what
+  happened.
+- **A lost iPhone may stop us (seen once, 2026-12-23):** when the cable drops, CarPlay lets the iPhone go back to the car for a moment. The car took it
+  for an iPod and switched to it (source 0x41), then to FM (0x10). For us that is a source chosen by the driver, so the music stops. The second drop of
+  the same drive did not do it. `sound_log.txt` of the next drive shows it; then: 0x41 that is gone (0x00) within seconds is not the driver's choice.
+- **Car, 0.2.0:** resume after the start (when does the car set its own source?), Sound Settings, Cover Flow's speed: the app's log
+  says "cover flow: N frames, drawing X ms, N late", the launcher's log "going on by itself: ...".
+- **A converter app would be nice** (owner, 2026-12-23; a note, nothing is to be built yet): on the computer, drop in discs or files, see covers
+  and titles, get `Surround/` folders on the card. `tools/surround_pack.py`, `tools/flowgen.c` and `tools/flow_card.py` do the work today.
+- Not in the emulator: any S/PDIF output, the `iec958` device with the "not audio" flag, the level of the stereo mix.
+- The song shows on the cluster only as text (TP 0x4E2); CarPlay also sends the 0x114 state, we do not.
+- SEEK on the wheel works only while the app is in front.
+- Converter: titles of discs come from `list.json` by hand or by iTunes id. They can be read from the picture
+  (take frame 20 or later: the first one often shows the song before) and look them up; compare lengths. A disc's own labels can be wrong
+  (Rumours: Songbird and Silver Springs are swapped).

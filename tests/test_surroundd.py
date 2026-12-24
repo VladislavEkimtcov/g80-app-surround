@@ -1,0 +1,1009 @@
+#!/usr/bin/env python3
+"""Host tests of the player service: the bursts against ffmpeg's own S/PDIF muxer, the source rules with a fake car,
+and the whole process with a stand-in aplay whose recording is decoded again."""
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+D = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, D)
+import surroundd as sd  # noqa: E402
+import sr_car  # noqa: E402
+import sr_keep  # noqa: E402
+
+DATA = os.path.join(D, 'data')
+FF = shutil.which('ffmpeg')
+
+
+def rd(p):
+    with open(p, 'rb') as f:
+        return f.read()
+
+
+class Bursts(unittest.TestCase):
+    @unittest.skipUnless(FF, 'no ffmpeg')
+    def test_same_as_ffmpeg(self):
+        for k in ('ac3', 'dts'):
+            t, out = sd.Track(os.path.join(DATA, 'check.' + k)), b''
+            while True:
+                f = t.frame()
+                if f is None:
+                    break
+                out += sd.burst(k, f)
+            ref = subprocess.run([FF, '-v', 'error', '-i', t.f.name, '-c', 'copy', '-f', 'spdif', '-'],
+                                 stdout=subprocess.PIPE, check=True).stdout
+            self.assertEqual(len(out), t.count * sd.SAMPLES[k] * 4)
+            a, b = bytearray(out), bytearray(ref)
+            diff = [i for i in range(min(len(a), len(b))) if a[i] != b[i]]
+            self.assertEqual((k, diff[:5], len(a)), (k, [], len(b)))
+            t.close()
+
+    def test_odd_frame(self):
+        b = bytearray(sd.burst('dts', b'\x7f\xfe\x80\x01' + b'\x11' * 2009))
+        self.assertEqual(len(b), 2048)
+        self.assertEqual(list(b[:12]), [0x72, 0xF8, 0x1F, 0x4E, 0x0B, 0, 0xE8, 0x3E, 0xFE, 0x7F, 0x01, 0x80])
+        self.assertEqual(list(b[8 + 2012:8 + 2016]), [0, 0x11, 0, 0])
+
+    def test_refused(self):
+        for h in (b'', b'ID3\x04' + b'\0' * 20, b'\x0b\x77\0\0\x40\x40' + b'\0' * 20, b'\x7f\xfe\x80\x01' + b'\0' * 20):
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(h)
+                f.flush()
+                self.assertRaises(sd.BadFile, sd.Track, f.name)
+
+    def test_seek_and_damage(self):
+        p = os.path.join(DATA, 'check.ac3')
+        t = sd.Track(p)
+        self.assertAlmostEqual(t.secs, 7.9, delta=0.05)
+        t.seek(3.2)
+        a = t.frame()
+        self.assertEqual(a, rd(p)[100 * 1792:101 * 1792])
+        t.seek(1e9)
+        self.assertIsNone(t.frame())
+        t.close()
+
+
+class Snd(object):
+    def __init__(self, e):
+        self.e, self.sent, self.up, self.deaf, self.src = e, [], False, False, None
+
+    def start(self):
+        self.up = True
+        return True
+
+    def alive(self):
+        return self.up
+
+    def put(self, s):
+        self.sent.append(s)
+        if not self.deaf and s.startswith('main'):
+            self.e[0].on_snd('ok main 0x61 0' if s == 'main 1' else 'ok main 0x10 0')
+            if s == 'main 1' and self.src is not None:
+                self.src.ev.append(('main', 0x61, 0))            # as the car's log shows it
+        return True
+
+    def close(self, _w):
+        self.sent.append('close')
+
+
+class Source(object):
+    def __init__(self):
+        self.base, self.ev = (0x10, 0), []
+
+    def start(self):
+        return self.base
+
+    def poll(self):
+        e, self.ev = self.ev, []
+        return e
+
+
+class Out(object):
+    """An output the test pulls by hand."""
+    def __init__(self, kind, route, pull, ended):
+        self.kind, self.route, self._pull, self.ended, self.stopped = kind, route, pull, ended, False
+
+    def stop(self):
+        self.stopped = True
+
+
+class Car(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.now = 100.0
+        box = []
+        self.snd, self.src, self.outs = Snd(box), Source(), []
+        self.snd.src = self.src
+
+        def out(*a):
+            self.outs.append(Out(*a))
+            return self.outs[-1]
+        self.e = sd.Engine(self.snd, self.src, DATA, out, lambda: self.now)
+        box.append(self.e)
+        self.files = []
+        for i, k in enumerate(('ac3', 'ac3', 'dts')):
+            p = os.path.join(self.d, '%d.%s' % (i, k))
+            n = {'ac3': 1792, 'dts': len(rd(os.path.join(DATA, 'silence.dts')))}[k]
+            with open(p, 'wb') as f:
+                f.write(rd(os.path.join(DATA, 'check.' + k))[:n * 60])
+            self.files.append(p)
+            self.e.command('add\t%s\tSong %d\tArtist\tAlbum' % (p, i))
+        self.e.command('routes\tac3=flag\tdts=flag')
+
+    def tearDown(self):
+        self.e._close()
+        shutil.rmtree(self.d)
+
+    def run_for(self, s):
+        for _i in range(int(round(s * 10))):
+            self.now += 0.1
+            self.e.tick()
+
+    def st(self):
+        return self.e.status().split('\t')
+
+    def pull(self, n=1):
+        r = None
+        for _i in range(n):
+            o = self.outs[-1]
+            r = self.e.pull(o)
+            if r is None:
+                self.e.ended(o, '')
+                return None
+        return r
+
+    def test_play_stop(self):
+        self.e.command('play\t0')
+        self.assertEqual(self.st()[1], 'wait')
+        self.assertEqual(self.snd.sent, [])
+        self.run_for(0.2)
+        self.assertEqual(self.snd.sent, ['base 0x10 0', 'main 1'])
+        self.assertEqual(self.outs, [])                          # no sound before the source is ours
+        self.run_for(0.5)
+        self.assertEqual((self.st()[1], len(self.outs), self.outs[0].route), ('play', 1, 'flag'))
+        quiet = self.e.quiet['ac3'][0]
+        self.assertEqual(self.pull(), quiet)                     # coded silence first
+        self.pull(30)
+        self.assertNotEqual(self.pull(), quiet)
+        self.e.command('stop')
+        self.run_for(0.1)
+        self.assertTrue(self.outs[0].stopped)
+        self.assertEqual(self.snd.sent[-1], 'main 0')
+        self.assertGreater(float(self.st()[3]), 0.3)             # the place is kept
+
+    def test_unproven_format_is_never_played(self):
+        self.e.command('routes\tac3=\tdts=flag')
+        self.e.command('play\t0')
+        self.run_for(2)
+        self.assertEqual((self.st()[1], self.st()[8], self.outs, self.snd.sent), ('stop', 'check-needed', [], []))
+
+    def test_disc_and_unknown_source(self):
+        self.src.base = (0x20, 0)
+        self.e.command('play\t0')
+        self.run_for(1)
+        self.assertEqual((self.st()[1], self.st()[8], self.outs), ('stop', 'disc', []))
+        self.assertNotIn('main 1', self.snd.sent)
+        self.src.base = None
+        self.e.command('play\t0')
+        self.run_for(4)
+        self.assertEqual((self.st()[8], self.outs), ('no-source', []))
+        self.assertNotIn('main 1', self.snd.sent)
+        self.src.base = (0x10, 0)
+        self.snd.deaf = True
+        self.e.command('play\t0')
+        self.run_for(7)
+        self.assertEqual((self.st()[8], self.outs, self.snd.sent[-1]), ('no-source', [], 'main 0'))
+
+    def go(self, i=0):
+        self.e.command('play\t%d' % i)
+        self.run_for(0.8)
+        self.pull(20)
+
+    def test_driver_chooses_radio(self):
+        self.go()
+        self.src.ev = [('main', 0xB0, 0)]
+        self.run_for(0.2)
+        self.assertEqual((self.st()[1], self.st()[8]), ('stop', 'other'))
+        self.assertTrue(self.outs[0].stopped)
+        self.assertIn('away', self.snd.sent)
+        self.assertNotIn('main 0', self.snd.sent)
+
+    def test_voice_mix_and_reassert(self):
+        self.go()
+        self.src.ev = [('mix', 0x00, 1)]
+        self.run_for(0.2)
+        at = self.e.track.at
+        self.assertEqual(self.pull(5), self.e.quiet['ac3'][0])
+        self.assertEqual(self.e.track.at, at)
+        self.src.ev = [('mix', 0x00, 0), ('main', 0x10, 0)]      # UISM puts its own source back
+        self.run_for(0.2)
+        n = self.snd.sent.count('main 1')
+        self.run_for(0.6)
+        self.assertEqual(self.snd.sent.count('main 1'), n + 1)
+        self.pull(20)
+        self.assertGreater(self.e.track.at, at)
+        self.assertEqual(self.st()[1], 'play')
+
+    def test_chosen_by_voice(self):
+        """The car's own lines (UISM in the emulator, 2026-12-24): "Sirius XM" while SiriusXM lies under us looks like a
+        cancelled command, but for the line that names the command."""
+        def says(*ev):
+            self.go()
+            n = self.snd.sent.count('main 1')
+            self.src.ev = [('mix', 0x01, 1)]
+            self.run_for(3)
+            self.src.ev = list(ev)
+            self.run_for(2)
+            return self.st()[1], self.st()[8], self.snd.sent.count('main 1') - n
+        self.assertEqual(says(('mix', 0x01, 0), ('main', 0x10, 0)), ('play', '-', 1))
+        self.assertEqual(says(('chose', 100, 0), ('mix', 0x01, 0), ('main', 0x10, 0)), ('stop', 'other', 0))
+        self.assertIn('away', self.snd.sent)
+        self.assertEqual(says(('mix', 0x01, 0), ('main', 0x10, 0), ('chose', 100, 0)), ('stop', 'other', 0))
+        self.assertEqual(says(('chose', 110, 0), ('mix', 0x01, 0), ('main', 0xB0, 0)), ('stop', 'other', 0))
+        self.assertEqual(self.e.base[0], 0xB0)
+        self.assertEqual(says(('mix', 0x01, 0), ('main', 0xB0, 0)), ('play', '-', 1))         # the old choice is used up
+
+    def test_source_again_after_a_channel(self):
+        self.go()
+        n = self.snd.sent.count('main 1')
+
+        def closes(ch, *more):
+            self.src.ev = [('mix', ch, 1)]
+            self.run_for(1)
+            self.assertEqual(self.pull(5), self.e.quiet['ac3'][0])
+            self.src.ev = [('mix', ch, 0)] + list(more)
+            self.run_for(0.3)
+            self.assertEqual(self.pull(5), self.e.quiet['ac3'][0])
+            self.run_for(1.5)
+            return self.snd.sent.count('main 1') - n
+        for i, ch in enumerate((0x2A, 0x01, 0x08)):              # CarPlay's directions, Siri, an announcement: nobody else sends it
+            self.assertEqual(closes(ch), i + 1)
+        self.assertEqual(closes(0x00), 3)                        # MICOM brings it back itself
+        self.assertEqual(closes(0x70), 3)
+        self.assertEqual(closes(0x01, ('main', 0x10, 0)), 4)     # the factory sent its own: once, not twice
+        self.assertEqual(len(self.e.fights), 1)                  # and our own sending is no fight
+        self.src.ev = [('mix', 0x01, 1), ('mix', 0x00, 1), ('mix', 0x01, 0)]
+        self.run_for(1.5)
+        self.assertEqual(self.snd.sent.count('main 1') - n, 4)   # another one is still open
+        self.src.ev = [('mix', 0x00, 0)]
+        self.run_for(1.5)
+        self.assertEqual((self.st()[1], self.st()[8]), ('play', '-'))
+        self.e.command('stop')
+        self.run_for(0.3)
+        self.src.ev = [('mix', 0x2A, 1), ('mix', 0x2A, 0)]
+        self.run_for(1.5)
+        self.assertEqual(self.snd.sent.count('main 1') - n, 4)   # not ours any more
+        self.assertEqual(self.snd.sent[-1], 'main 0')
+
+    def test_same_source_is_only_logged(self):
+        self.go()
+        said = []
+        self.e.log_out = said.append
+        sent = list(self.snd.sent)
+        self.src.ev = [('mix', 0x01, 1), ('mix', 0x01, 0)]
+        self.run_for(1)
+        self.src.ev = [('same', '31', 0)] * 60
+        self.run_for(1)
+        same = [x for x in said if 'asked for its source' in x]
+        self.assertEqual(len(same), 50)
+        self.assertIn('31, which it thinks is on; before it: channel 0x01 closed, 1.', same[0])
+        self.assertEqual((self.st()[1], [x for x in self.snd.sent if x not in sent]), ('play', []))
+
+    def test_songs_formats_end(self):
+        self.go()
+        self.pull(60)
+        self.assertEqual(self.st()[2], '1')                      # the next song, same output, no gap
+        self.assertEqual(len(self.outs), 1)
+        while self.pull() is not None:
+            pass
+        self.assertEqual(self.st()[2], '2')
+        self.run_for(0.3)
+        self.assertEqual((len(self.outs), self.outs[1].kind), (2, 'dts'))
+        while self.pull() is not None:
+            pass
+        self.run_for(0.3)
+        self.assertEqual((self.st()[1], self.st()[2], self.st()[8]), ('stop', '0', '-'))
+        self.assertEqual(self.snd.sent[-1], 'main 0')
+
+    def test_repeat_shuffle_skip(self):
+        self.e.command('repeat\t1')
+        self.go(2)
+        self.pull(80)
+        self.assertEqual(self.st()[2], '0')
+        self.e.command('shuffle\t1')
+        self.assertEqual(self.st()[2], '0')
+        self.assertEqual(sorted(self.e.order), [0, 1, 2])
+        self.e.command('shuffle\t0')
+        self.e.command('next')
+        self.assertEqual(self.st()[2], '1')
+        self.e.command('pause')
+        self.e.command('next')
+        self.assertEqual((self.st()[1], self.st()[2]), ('pause', '2'))
+        self.run_for(301)
+        self.assertEqual((self.st()[1], self.snd.sent[-1]), ('stop', 'main 0'))
+
+    def test_missing_file_is_skipped(self):
+        os.unlink(self.files[1])
+        self.go()
+        while self.pull() is not None:
+            pass
+        self.assertEqual(self.st()[2], '2')
+        self.e.command('play\t1')
+        self.assertEqual((self.st()[1], self.st()[8]), ('stop', 'file'))
+
+    def test_player_dies(self):
+        self.go()
+        for _i in range(3):
+            self.e.ended(self.outs[-1], 'broken pipe')
+            self.run_for(0.3)
+        self.assertEqual((self.st()[1], self.st()[8], self.snd.sent[-1]), ('stop', 'device', 'main 0'))
+
+    def test_check(self):
+        self.e.command('routes\tac3=\tdts=')
+        self.e.command('check\tac3\tflag')
+        self.run_for(0.8)
+        self.assertEqual((self.st()[1], self.outs[0].kind, self.outs[0].route), ('check', 'ac3', 'flag'))
+        while self.pull() is not None:
+            pass
+        self.run_for(0.2)
+        self.assertEqual((self.st()[1], self.snd.sent[-1]), ('stop', 'main 0'))
+
+    def test_bad_commands(self):
+        for c in ('', 'play', 'play\tx', 'play\t99', 'seek\t', 'check\tmp3\tflag', 'check\tac3\trm', 'add\tx', 'zz\t\t'):
+            self.assertEqual(self.e.command(c), [])
+        self.assertEqual(self.st()[1], 'stop')
+
+
+    # -- going on by itself
+    class Helper(object):
+        """sr_car.py: answers at once."""
+        def __init__(self, e, power):
+            self.e, self.power, self.sent, self.up = e, power, [], True
+
+        def alive(self):
+            return self.up
+
+        start = alive
+
+        def put(self, s):
+            self.sent.append(s)
+            if s == 'power':
+                self.e.on_car('power ' + self.power)
+
+    def saved(self, state='play', at=1, secs=0.5):
+        q = sr_keep.queue_bytes([[p, 'S', 'A', 'B'] for p in self.files], [2, 0, 1], {'ac3': 'raw', 'dts': 'flag'}, 1, 0)
+        k = sr_keep.parse_queue(q)
+        k.update(at=at, secs=secs, state=state)
+        self.e.command('clear')
+        self.e.routes = {'ac3': None, 'dts': None}
+        self.e.car = self.Helper(self.e, 'on')
+        return k
+
+    def test_goes_on_after_the_start(self):
+        self.e.restore(self.saved(), True)
+        self.assertIsNone(self.e.snapshot())
+        self.run_for(1)
+        self.assertEqual((self.st()[1], self.outs, 'main 1' in self.snd.sent), ('stop', [], False))
+        self.src.ev = [('main', 0xB0, 0)]                        # the car sets its radio
+        self.run_for(2.5)
+        self.assertEqual(self.outs, [])
+        self.run_for(1.5)
+        self.assertEqual((self.st()[1], self.st()[2], self.outs[0].route), ('play', '0', 'raw'))
+        self.assertEqual(self.snd.sent[-3:-1], ['base 0xb0 0', 'main 1'])
+        self.assertGreaterEqual(self.e.track.pos, 0.48)
+        self.src.ev = [('main', 0xB0, 0)]                        # its start sets the radio once more: not the driver
+        self.run_for(1)
+        self.assertEqual((self.st()[1], self.snd.sent[-1]), ('play', 'main 1'))
+        self.src.ev = [('main', 0x10, 0)]                        # another source is the driver
+        self.run_for(0.2)
+        self.assertEqual((self.st()[1], self.st()[8]), ('stop', 'other'))
+
+    def test_waits_for_the_ignition(self):
+        self.e.restore(self.saved(), True)
+        self.e.car.power = 'off'
+        self.src.ev = [('main', 0xB0, 0)]
+        self.run_for(400)                                        # on the battery
+        self.assertEqual((self.st()[1], self.outs), ('stop', []))
+        self.e.car.power = 'on'
+        self.run_for(6)
+        self.assertEqual(self.st()[1], 'play')
+
+    def test_does_not_go_on(self):
+        for k, go in ((self.saved('stop'), True), (self.saved('pause'), True), (self.saved(), False)):
+            self.e.restore(k, go)
+            self.src.ev = [('main', 0xB0, 0)]
+            self.run_for(10)
+            self.assertEqual((self.st()[1], self.outs), ('stop', []))
+            self.assertAlmostEqual(float(self.st()[3]), 0.5)     # but the place is there
+        self.e.restore(self.saved(), True)                       # a disc
+        self.src.ev = [('main', 0x20, 0)]
+        self.run_for(10)
+        self.assertEqual((self.st()[1], self.outs), ('stop', []))
+        self.e.restore(self.saved(), True)                       # the driver is faster
+        self.e.command('stop')
+        self.src.ev = [('main', 0xB0, 0)]
+        self.run_for(10)
+        self.assertEqual((self.st()[1], self.outs), ('stop', []))
+        self.e.restore(self.saved(), True)                       # a car that says nothing: again at the next start
+        self.src.base = None
+        self.e.car.up = False
+        self.run_for(200)
+        self.assertEqual((self.e.auto, self.outs, self.e.snapshot()), (None, [], None))
+
+    def test_car_off_and_on(self):
+        self.go()
+        self.src.ev = [('power', 0, 0)]
+        self.run_for(0.2)
+        at = self.e.track.at
+        self.assertEqual(self.pull(5), self.e.quiet['ac3'][0])
+        self.assertEqual((self.e.track.at, self.e.snapshot()), (at, None))
+        self.run_for(6)
+        self.assertTrue(self.outs[0].stopped)
+        self.src.ev = [('power', 1, 0), ('main', 0xB0, 0)]
+        self.run_for(3)
+        self.assertEqual((self.st()[1], len(self.outs), self.snd.sent[-1]), ('play', 2, 'main 1'))
+        self.pull(20)
+        self.assertGreater(self.e.track.at, at)
+
+    def test_what_is_kept(self):
+        self.go(1)
+        s = self.e.snapshot()
+        self.assertEqual((s[1], s[3], sr_keep.parse_queue(s[0])['routes']), (1, 'play', {'ac3': 'flag', 'dts': 'flag'}))
+        self.e.command('autoresume\t0')
+        self.assertEqual(self.e.snapshot()[3], 'stop')
+        self.e.command('autoresume\t1')
+        self.src.ev = [('main', 0xB0, 0)]                        # another source: the driver ...
+        self.run_for(0.2)
+        self.assertIsNone(self.e.snapshot())
+        self.run_for(9)
+        self.assertEqual(self.e.snapshot()[3], 'stop')
+        self.go(1)
+        self.src.ev = [('main', 0xB0, 0)]                        # ... unless the car is switched off with it
+        self.run_for(0.2)
+        self.src.ev = [('power', 0, 0)]
+        self.run_for(30)
+        self.assertIsNone(self.e.snapshot())
+        self.go(1)
+        self.assertEqual(self.e.snapshot()[3], 'play')
+
+    def test_sound_screen(self):
+        self.e.car = self.Helper(self.e, 'on')
+        self.e.command('car\tready')
+        self.assertEqual(self.e.car.sent, [])
+        self.e.command('car\tsound')
+        self.assertEqual(self.e.car.sent, ['sound'])
+        came = []
+        self.e.come_back = lambda: came.append(1)
+        self.src.ev = [('back', 0, 0), ('home', 0, 0)]           # BACK: to us again
+        self.run_for(0.3)
+        self.assertEqual(came, [1])
+        self.src.ev = [('back', 0, 0), ('home', 0, 0)]           # later ones are not our business
+        self.run_for(0.3)
+        self.e.command('car\tsound')
+        self.src.ev = [('home', 0, 0)]                           # HOME stays HOME
+        self.run_for(4)
+        self.src.ev = [('back', 0, 0), ('home', 0, 0)]
+        self.run_for(0.3)
+        self.assertEqual(came, [1])
+        self.e.command('car\tsound')
+        self.src.ev = [('home', 0, 0)]                           # the lines of two programs, the other way round
+        self.run_for(0.6)
+        self.src.ev = [('back', 0, 0)]
+        self.run_for(0.3)
+        self.assertEqual(came, [1, 1])
+
+
+class Shared(Car):
+    """With a launcher that shares out the sound. All of Car again, with one that always says yes; then the rest."""
+
+    def setUp(self):
+        Car.setUp(self)
+        self.asked, self.answer = [], {'audio want music driver': 'yes music', 'audio want music auto': 'yes music'}
+
+        def ask(line):
+            self.asked.append(line)
+            if line in self.answer:
+                self.later.append(self.answer[line])
+        self.later = []
+        self.e.ask = ask
+
+    def run_for(self, s):
+        for _i in range(int(round(s * 10))):
+            Car.run_for(self, 0.1)
+            while self.later:
+                self.e.on_share(self.later.pop(0))
+
+    def test_play_stop(self):                                    # one tick later than without a launcher
+        self.test_asks_first()
+
+    def test_asks_first(self):
+        self.answer = {}
+        self.e.command('play\t0')
+        self.run_for(3)
+        self.assertEqual((self.st()[1], self.snd.sent, self.asked), ('wait', [], ['audio want music driver']))
+        self.e.on_share('yes music')
+        self.run_for(0.8)
+        self.assertEqual((self.st()[1], self.snd.sent[:2]), ('play', ['base 0x10 0', 'main 1']))
+        self.e.command('pause')
+        self.run_for(1)
+        self.e.command('resume')
+        self.e.command('next')
+        self.run_for(1)
+        self.assertEqual(self.asked, ['audio want music driver'])
+        self.e.command('stop')
+        self.run_for(0.3)
+        self.assertEqual((self.snd.sent[-1], self.asked[1:]), ('main 0', ['audio done music end']))
+
+    def test_no_answer(self):
+        self.answer = {}
+        self.e.command('play\t0')
+        self.run_for(5)
+        self.assertEqual(self.st()[1], 'wait')
+        self.run_for(2)
+        self.assertEqual(self.st()[1], 'play')
+
+    def test_not_wanted_any_more(self):
+        self.answer = {}
+        self.e.command('play\t0')
+        self.run_for(0.5)
+        self.e.command('stop')
+        self.run_for(0.2)
+        self.assertEqual(self.asked, ['audio want music driver', 'audio done music end'])
+        self.e.on_share('yes music')                             # it was on its way
+        self.run_for(0.2)
+        self.assertEqual((self.asked[2:], self.snd.sent), (['audio done music end'], []))
+
+    def test_somebody_speaks(self):
+        self.answer = {'audio want music driver': 'no music voice'}
+        self.e.command('play\t0')
+        self.run_for(3)
+        self.assertEqual(self.st()[1], 'wait')
+        self.assertTrue(2 <= len(self.asked) <= 4, self.asked)
+        self.answer = {'audio want music driver': 'yes music'}
+        self.run_for(3)
+        self.assertEqual(self.st()[1], 'play')
+
+    def test_hold_and_go(self):
+        self.go()
+        self.e.on_share('hold')
+        self.run_for(0.1)
+        at = self.e.track.at
+        self.assertEqual(self.pull(3), self.e.quiet['ac3'][0])
+        self.assertNotIn('audio held', self.asked)               # what was written before is still heard
+        self.run_for(0.5)
+        self.assertEqual(self.asked[-1], 'audio held')
+        self.src.ev = [('mix', 0x2A, 1)]
+        self.run_for(3)
+        self.assertEqual(self.pull(20), self.e.quiet['ac3'][0])
+        self.assertEqual((self.e.track.at, self.outs[0].stopped), (at, False))
+        n = self.snd.sent.count('main 1')
+        self.src.ev = [('mix', 0x2A, 0)]
+        self.run_for(0.1)
+        self.e.on_share('go')
+        self.run_for(2)
+        self.assertEqual(self.snd.sent.count('main 1'), n + 1)   # once, though both "go" and the car's log ask for it
+        self.pull(20)
+        self.assertGreater(self.e.track.at, at)
+        self.e.on_share('hold')                                  # the closing line comes after "go"
+        self.src.ev = [('mix', 0x01, 1)]
+        self.run_for(1)
+        self.e.on_share('go')
+        self.src.ev = [('mix', 0x01, 0)]
+        self.run_for(2)
+        self.assertEqual(self.snd.sent.count('main 1'), n + 2)
+        self.assertEqual(self.asked.count('audio held'), 2)
+
+    def test_stop_gives_back_first(self):
+        self.go()
+        self.pull(30)
+        self.snd.deaf = True                                     # cp_snd's answer takes its time
+        self.e.on_share('stop music carplay')
+        self.run_for(0.3)
+        self.assertEqual((self.st()[1], self.st()[8], self.snd.sent[-1], self.outs[0].stopped), ('stop', 'app', 'main 0', True))
+        self.assertNotIn('audio done music taken', self.asked)
+        self.e.on_snd('ok main 0x10 0')
+        self.run_for(0.1)
+        self.assertEqual(self.asked[-1], 'audio done music taken')
+        self.assertGreater(float(self.st()[3]), 0.3)
+        self.assertEqual(self.e.snapshot()[3], 'stop')           # the driver replaced it: also at the next start
+        self.snd.deaf = False
+        self.go()                                                # and back
+        self.assertEqual((self.st()[1], self.asked[-1]), ('play', 'audio want music driver'))
+
+    def test_quick_driver(self):
+        self.go()
+        self.e.on_share('stop music carplay')
+        self.e.command('play\t1')                                # before we have let go
+        self.run_for(1.5)
+        self.assertEqual(self.asked[-2:], ['audio done music taken', 'audio want music driver'])
+        self.assertEqual(self.st()[1], 'play')
+        self.assertEqual([x for x in self.snd.sent if x.startswith('main')][-2:], ['main 0', 'main 1'])
+
+    def test_no_word_from_cp_snd(self):
+        self.go()
+        self.snd.deaf = True
+        self.e.command('stop')
+        self.run_for(0.9)
+        self.assertNotIn('audio done music end', self.asked)
+        self.run_for(0.4)
+        self.assertIn('audio done music end', self.asked)
+
+    def test_driver_chose_says_car(self):
+        self.go()
+        self.src.ev = [('main', 0xB0, 0)]
+        self.run_for(1.5)
+        self.assertEqual((self.asked[-1], self.st()[8]), ('audio done music car', 'other'))
+
+    def test_source_of_the_app_before(self):
+        """Its "main 0" can be read after ours was taken: not the driver's choice."""
+        self.snd.src = None
+        self.e.command('play\t0')
+        self.run_for(0.3)
+        self.src.ev = [('main', 0xB0, 0), ('main', 0x61, 0)]
+        self.run_for(1)
+        self.assertEqual((self.st()[1], self.e.base), ('play', (0xB0, 0)))
+        self.assertIn('base 0xb0 0', self.snd.sent)
+        self.src.ev = [('main', 0x10, 0)]                        # after ours it is
+        self.run_for(0.2)
+        self.assertEqual((self.st()[1], self.st()[8]), ('stop', 'other'))
+
+    def start_again(self):
+        self.go()
+        x = self.e.snapshot()
+        e = self.e
+        self.tearDown()
+        self.setUp()
+        del e
+        k = dict(queue=[list(q) for q in self.e.queue], order=[0, 1, 2], routes={'ac3': 'flag', 'dts': 'flag'}, shuffle=0, repeat=0,
+                 at=0, secs=0.5, state=x[3])
+        self.e.queue = []
+        self.e.restore(k, True)
+
+    def test_going_on_asks_at_once(self):
+        self.start_again()
+        self.run_for(0.2)
+        self.assertEqual((self.asked, self.snd.sent[:1]), (['audio want music auto'], ['query']))
+        self.src.ev = [('main', 0x10, 0)]
+        self.run_for(5)
+        self.assertEqual(self.st()[1], 'play')
+        self.assertEqual(self.asked, ['audio want music auto'])
+
+    def test_refused_at_the_start(self):
+        self.start_again()
+        self.answer = {'audio want music auto': 'no music busy'}
+        self.src.ev = [('main', 0x10, 0)]
+        self.run_for(6)
+        self.assertEqual((self.st()[1], self.st()[8]), ('stop', 'app'))
+        self.assertNotIn('main 1', self.snd.sent)
+        self.assertIsNone(self.e.snapshot())                     # another try at the next start
+        self.assertEqual(self.asked, ['audio want music auto'])
+
+    def test_driver_while_asking_by_itself(self):
+        self.start_again()
+        self.answer = {'audio want music driver': 'yes music'}
+        self.src.ev = [('main', 0x10, 0)]
+        self.run_for(0.3)
+        self.e.command('play\t1')
+        self.run_for(0.2)
+        self.assertEqual(self.e.grant, 'asked')                  # the answer to "auto" is still on its way
+        self.e.on_share('no music busy')
+        self.run_for(0.1)
+        self.e.on_snd('last 0x10')
+        self.run_for(3)
+        self.assertEqual((self.st()[1], self.asked[-1]), ('play', 'audio want music driver'))
+
+    def test_disc_at_the_start(self):
+        self.start_again()
+        self.src.ev = [('main', 0x20, 0)]
+        self.run_for(6)
+        self.assertEqual((self.st()[1], self.asked), ('stop', ['audio want music auto', 'audio done music end']))
+
+    def test_another_app_while_the_car_is_off(self):
+        self.go()
+        self.src.ev = [('power', 0, 0)]
+        self.run_for(1)
+        self.e.on_share('stop music carplay')
+        self.run_for(0.5)
+        self.assertEqual((self.st()[1], self.asked[-1]), ('stop', 'audio done music taken'))
+
+    def test_player_fails(self):
+        self.go()
+        for _i in range(3):
+            self.e.ended(self.outs[-1], 'busy')
+            self.run_for(0.3)
+        self.run_for(1.5)
+        self.assertEqual((self.st()[8], self.asked[-1]), ('device', 'audio done music device'))
+
+
+class Kept(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.k = sr_keep.Keep(self.d)
+        self.q = sr_keep.queue_bytes([['/a b.ac3', 'T\u00eft', 'A', 'B'], ['/c.dts', '', '', '']], [1, 0], {'ac3': 'flag', 'dts': None}, 0, 1)
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def test_place(self):
+        self.assertIsNone(self.k.load())
+        for i in range(5):
+            self.k.write((self.q, i % 2, 10.0 * i, 'play'))
+        g = sr_keep.Keep(self.d).load()
+        self.assertEqual((g['at'], g['secs'], g['state'], g['order'], g['repeat']), (0, 40.0, 'play', [1, 0], 1))
+        self.assertEqual((g['queue'][0][1], g['routes']), ('T\u00eft', {'ac3': 'flag', 'dts': None}))
+        p = os.path.join(self.d, sr_keep.PLACE)
+        b = rd(p)
+        self.assertEqual(len(b), 1024)
+        for cut in (0, 7, 20, 300, 511):                         # the power went while the newest record was written
+            for junk in (b'\0', b'\n', b'7'):
+                i = 512 * (5 % 2)
+                with open(p, 'wb') as f:
+                    f.write(b[:i + cut] + junk * (512 - cut) + b[i + 512:])
+                r = sr_keep.Keep(self.d).load()
+                self.assertIn((r['at'], r['secs']), ((1, 30.0), (0, 40.0)))
+        with open(p, 'wb') as f:
+            f.write(b)
+        # another list: it goes into the other file; cut anywhere, the old one counts
+        q2 = self.q.replace(b'T\xc3\xaft', b'Two')
+        k = sr_keep.Keep(self.d)
+        k.load()
+        k.write((q2, 1, 3.0, 'play'))
+        g = sr_keep.Keep(self.d).load()
+        self.assertEqual((g['queue'][0][1], g['at'], g['secs']), ('Two', 1, 3.0))
+        new = [x for x in k.lists if b'Two' in rd(x)][0]
+        for left in (b'', q2[:50]):
+            with open(new, 'wb') as f:
+                f.write(left)
+            g = sr_keep.Keep(self.d).load()
+            self.assertEqual((g['queue'][0][1], g['secs'], g['state']), ('T\u00eft', 40.0, 'play'))
+        for x in k.lists:
+            with open(x, 'ab') as f:
+                f.write(b'x')
+        self.assertIsNone(sr_keep.Keep(self.d).load())
+
+    def test_card(self):
+        said, log = [], []
+        c = sr_keep.Card(self.k, said.append, log.append)
+        t = 100.0
+        c.job(None, t)
+        c.job((self.q, 0, 1.0, 'play'), t)
+        c.job((self.q, 0, 1.1, 'play'), t + 0.1)
+        self.assertEqual(said, ['rw'])
+        c.answer('rw-ok', t + 0.2)
+        self.assertEqual((said, self.k.n), (['rw', 'ro'], 1))
+        for i in range(600):                                     # a minute: every 10 s
+            c.job((self.q, 0, i / 10.0, 'play'), t + 0.2 + i / 10.0)
+            if said[-1] == 'rw':
+                c.answer('rw-ok', t + 0.2 + i / 10.0)
+        self.assertEqual(self.k.n, 6)
+        c.job((self.q, 1, 0.0, 'play'), t + 62.5)                # the next song: soon
+        c.answer('rw-fail read-only', t + 62.6)
+        for i in range(290):
+            c.job((self.q, 1, 0.0, 'pause'), t + 62.7 + i / 10.0)
+        self.assertEqual((said[-1], len(log)), ('rw', 1))
+        c.job((self.q, 1, 0.0, 'pause'), t + 95)
+        c.answer('rw-ok', t + 95)
+        n = len(said)
+        for i in range(900):                                     # paused: written once
+            c.job((self.q, 1, 0.0, 'pause'), t + 96 + i)
+        self.assertEqual((len(said), sr_keep.Keep(self.d).load()['state']), (n, 'pause'))
+        c.answer('rw-ok', t + 2000)                              # nobody asked: given back
+        self.assertEqual(said[-1], 'ro')
+
+
+    def test_sound_log(self):
+        now = [1.8e9]
+        g = sr_keep.SoundLog(self.d, lambda: now[0])
+        p = os.path.join(self.d, sr_keep.SOUND)
+        g.add('the driver chose\nsource 0xb0')
+        g.write()
+        self.assertEqual((len(rd(p)), g.new), (g.SIZE, False))
+        g = sr_keep.SoundLog(self.d, lambda: now[0])             # the next start of the car: the old lines stay
+        for i in range(2000):
+            g.add('line %d T\u00eft' % i)
+            now[0] += 1
+            self.assertLess(len(g.text), g.SIZE)
+            if i == 3:
+                g.write()
+                self.assertIn(b'the driver chose source 0xb0\n', rd(p))
+        g.add('x' * 5000)
+        g.write()
+        r = rd(p).rstrip().split(b'\n')
+        self.assertEqual(len(rd(p)), g.SIZE)
+        self.assertGreater(len(rd(p).rstrip()), g.SIZE // 2)
+        self.assertEqual((len(r[-1]), r[-2][20:29]), (200, b'line 1999'))
+        self.assertEqual(r[0][:2], b'20')
+        # paused: the card is asked for only when there is something new, and not more often than every 10 s
+        said = []
+        c = sr_keep.Card(self.k, said.append, lambda s: None, g)
+        c.job((self.q, 0, 1.0, 'pause'), 100.0)
+        c.answer('rw-ok', 100.0)
+        for i in range(600):
+            c.job((self.q, 0, 1.0, 'pause'), 100.0 + i / 10.0)
+        self.assertEqual(said, ['rw', 'ro'])
+        for i in range(600):
+            g.add('channel')
+            c.job((self.q, 0, 1.0, 'pause'), 160.0 + i / 10.0)
+            if said[-1] == 'rw':
+                c.answer('rw-ok', 160.0 + i / 10.0)
+        self.assertIn(said.count('rw'), (7, 8))
+
+
+class CarTalk(unittest.TestCase):
+    def test_event(self):
+        e = sr_car.sound_event()                                 # as AppRadio::launchSettingSound builds it
+        self.assertEqual(e[:4], (69, 25, 1, 221))
+        self.assertEqual((len(e[4]), bytearray(e[4])[12]), (20, 1))
+        self.assertEqual([sr_car.power_of(x) for x in ((3, 0x23, 0x0B), (0, 0, 0), (0, 2, 0), (1,), None)], ['on', 'off', 'on', '?', '?'])
+
+    def test_power_lines(self):
+        with tempfile.NamedTemporaryFile() as f:
+            c = sd.CarLog(f.name)
+            self.assertIsNone(c.start())
+            a = b'Dec 11 18:19:13 localhost AppStandBy[352]:  High      :: NotifyFromUIStateManagerCommon ::'
+            f.write(a + b' EVT_ACC_CHANGED => EVT_POWER_STATE_NORMAL_OFF / EVT_POWER_STATE_LOGIC_OFF\n' +
+                    a + b'  EVT_POWER_STATE_NORMAL_ON / EVT_POWER_STATE_LOGIC_ON\n' +
+                    a + b'  EVT_POWER_STATE_NORMAL_OFF / EVT_POWER_STATE_LOGIC_OFF\n' +
+                    b'Dec 23 22:02:47 localhost UIStateManagerDaemon[402]:  High      :: OnHandleBackKey [1]\n' +
+                    b'Dec 23 22:02:47 localhost AppHomeMenu[607]:  High      :: NotifyFromUIStateManagerGeneric :: EVT_REQUEST_PRE_FG (22:2:47)\n' +
+                    b'Nov 23 13:47:57 localhost UIStateManagerDaemon[326]:  High      :: QAudioStateManager::MainAudioPathChange --> ucAvModeState[31], m_ucCurrentMicomAVMode[0], Mute[0] TIME[13:47:55.158]\n' +
+                    b'Nov 23 13:48:20 localhost UIStateManagerDaemon[326]:  High      :: QAudioStateManager::MainAudioPathChange --> ucAvModeState[31], m_ucCurrentMicomAVMode[31], Mute[0] TIME[13:48:00.756]\n' +
+                    b'Dec 24 07:35:43 localhost UIStateManagerDaemon[378]:  High      :: OnHandleVehicleVRCommand C[100]\n' +
+                    b'Dec 11 18:19:37 localhost MMus[350]:  High      :: [00.750295] [350] MW to Micom(6) : 01 10 00 02 b0 00 \n')
+            f.flush()
+            self.assertEqual(c.poll(), [('power', 1, 0), ('power', 0, 0), ('back', 0, 0), ('home', 0, 0), ('same', '31', 0), ('chose', 100, 0), ('main', 0xB0, 0)])
+            self.assertEqual(c.start(), (0xB0, 0))
+
+
+APLAY = '''#!%s
+import os, sys, time
+f = open(os.environ['REC'], 'ab'); t = time.time(); n = 0
+while True:
+    d = os.read(0, 3840)
+    if not d: break
+    f.write(d); f.flush(); n += len(d)
+    w = t + n / 192000.0 / 8 - time.time()       # eight times as fast as the real one
+    if w > 0: time.sleep(w)
+'''
+SND = '''
+import sys
+for l in iter(sys.stdin.readline, ''):
+    if l.startswith('main'): print('ok main 0x%s 0' % ('61' if l.split()[1] == '1' else '10')); sys.stdout.flush()
+    open(sys.argv[1], 'a').write(l)
+open(sys.argv[1], 'a').write('END\\n')
+'''
+
+
+@unittest.skipUnless(FF, 'no ffmpeg')
+class Process(unittest.TestCase):
+    def test_whole(self):
+        d = tempfile.mkdtemp(dir='/tmp')
+        try:
+            with open(d + '/aplay', 'w') as f:
+                f.write(APLAY % sys.executable)
+            os.chmod(d + '/aplay', stat.S_IRWXU)
+            with open(d + '/snd.py', 'w') as f:
+                f.write(SND)
+            with open(d + '/car.log', 'w') as f:
+                f.write('x MMus[1]: y MW to Micom(6) : 01 10 00 02 10 00\n')
+            env = dict(os.environ, PATH=d + ':' + os.environ['PATH'], REC=d + '/rec', G80_SURROUND_SOCK=d + '/s',
+                       G80_SURROUND_SND='%s %s/snd.py %s/snd.log' % (sys.executable, d, d),
+                       G80_SURROUND_CARLOG=d + '/car.log', G80_APP_DIR=D)
+            p = subprocess.Popen([sys.executable, D + '/surroundd.py'], env=env, stderr=subprocess.PIPE)
+            for _i in range(100):
+                if os.path.exists(d + '/s'):
+                    break
+                time.sleep(0.05)
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(d + '/s')
+            s.sendall(('routes\tac3=raw\nadd\t%s/check.ac3\tT\u00eft\tA\tB\nlist\nplay\t0\n' % DATA).encode('utf-8'))
+            s.settimeout(10)
+            got = b''
+            while got.count(b'st\tstop') < 2 and (b'st\tplay' not in got or b'st\tstop' not in got.split(b'st\tplay')[-1]):
+                got += s.recv(65536)
+            self.assertIn('qi\t0\t%s/check.ac3\tT\u00eft\tA\tB\n' % DATA, got.decode('utf-8'))
+            p.terminate()
+            err = p.communicate(timeout=10)[1].decode()
+            self.assertEqual(p.returncode, 0, err)
+            time.sleep(0.2)
+            log = rd(d + '/snd.log').decode().split('\n')
+            self.assertEqual(log[0:2], ['base 0x10 0', 'main 1'])
+            self.assertIn('main 0', log)
+            self.assertIn('END', log)
+            # what reached "S/PDIF", decoded: the six speakers in their order
+            raw = subprocess.run([FF, '-v', 'error', '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', d + '/rec', '-f', 'null', '-'],
+                                 stderr=subprocess.PIPE).stderr
+            self.assertEqual(raw, b'')
+            rec = rd(d + '/rec')
+            self.assertEqual(len(rec) % 6144, 0)
+            es = b''
+            for i in range(0, len(rec), 6144):
+                self.assertEqual(rec[i:i + 6], b'\x72\xf8\x1f\x4e\x01\x00')
+                es += b''.join(rec[j + 1:j + 2] + rec[j:j + 1] for j in range(i + 8, i + 8 + 1792, 2))
+            whole = rd(DATA + '/check.ac3')
+            self.assertEqual(es[-len(whole):], whole)
+            self.assertGreaterEqual(len(es) - len(whole), 12 * 1792)     # the lead-in of coded silence
+        finally:
+            shutil.rmtree(d)
+
+
+@unittest.skipUnless(FF, 'no ffmpeg')
+class Restart(unittest.TestCase):
+    """The power goes while music plays (SIGKILL); the next start goes on by itself."""
+
+    def test_whole(self):
+        d = tempfile.mkdtemp(dir='/tmp')
+        try:
+            for n, t in (('aplay', APLAY % sys.executable), ('snd.py', SND.replace("    open(sys", """    if l.startswith('query'): print('last 0x10'); sys.stdout.flush()
+    open(sys""", 1)), ('car.py', "import sys\nfor l in iter(sys.stdin.readline, ''): print('power on'); sys.stdout.flush()\n"),
+                         ('car.log', 'x MMus[1]: y MW to Micom(6) : 01 10 00 02 10 00\n')):
+                with open(os.path.join(d, n), 'w') as f:
+                    f.write(t)
+            os.chmod(d + '/aplay', stat.S_IRWXU)
+            os.mkdir(d + '/data')
+            song = d + '/long.ac3'
+            with open(song, 'wb') as f:
+                f.write(rd(DATA + '/check.ac3') * 40)
+            env = dict(os.environ, PATH=d + ':' + os.environ['PATH'], REC=d + '/rec', G80_SURROUND_SOCK=d + '/s', G80_DATA_DIR=d + '/data',
+                       G80_SURROUND_SND='%s %s/snd.py %s/snd.log' % (sys.executable, d, d), G80_SURROUND_CAR='%s %s/car.py' % (sys.executable, d),
+                       G80_SURROUND_CARLOG=d + '/car.log', G80_APP_DIR=D)
+
+            def start(**more):
+                p = subprocess.Popen([sys.executable, D + '/surroundd.py'], env=dict(env, **more), stderr=subprocess.PIPE)
+                for _i in range(100):
+                    try:
+                        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        s.connect(d + '/s')
+                        break
+                    except OSError:
+                        time.sleep(0.05)
+                s.settimeout(15)
+                return p, s
+
+            def until(s, what):
+                got = b''
+                while what not in got:
+                    got += s.recv(65536)
+                return [x for x in got.decode().split('\n') if what.decode() in x][0].split('\t')
+            p, s = start()
+            s.sendall(('routes\tac3=raw\nadd\t%s\tT\tA\tB\nplay\t0\t100\n' % song).encode())
+            until(s, b'st\tplay')
+            for _i in range(100):
+                if os.path.exists(d + '/data/resume.place') and sr_keep.Keep(d + '/data').load():
+                    break
+                time.sleep(0.05)
+            p.kill()
+            p.communicate()
+            s.close()
+            time.sleep(0.3)
+            p, s = start()
+            st = until(s, b'st\tplay')
+            self.assertGreater(float(st[3]), 98.0)
+            p.kill()
+            p.communicate()
+            s.close()
+            time.sleep(0.3)
+            p, s = start(G80_SERVICE_RUN='2')                    # after a crash: the place, but no music
+            time.sleep(5)
+            st = until(s, b'st\t')
+            self.assertEqual(st[1], 'stop')
+            self.assertGreater(float(st[3]), 98.0)
+            p.terminate()
+            err = p.communicate(timeout=10)[1].decode()
+            self.assertEqual(p.returncode, 0, err)
+            self.assertEqual(sr_keep.Keep(d + '/data').load()['state'], 'stop')
+            t = rd(d + '/data/' + sr_keep.SOUND)                 # three starts, and what the sound did
+            self.assertEqual((len(t), t.count(b' ready\n')), (32768, 3), t.rstrip().decode())
+            self.assertIn(b'going on by itself: over source 0x10', t)
+        finally:
+            shutil.rmtree(d)
+
+
+if __name__ == '__main__':
+    unittest.main()
