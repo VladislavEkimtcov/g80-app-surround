@@ -9,5 +9,5 @@ mkdir "$t/sr"; cp "$D"/tests/emulator_{guest,voice}.py "$t/sr/"; (cd "$D/build/s
 # the line in is slow: only the Python files, packed (the guest has no gzip), over a copy of the app on the card
 (cd "$t" && COPYFILE_DISABLE=1 tar --format ustar -cf sr.tar sr && python3 -c "import zlib; open('sr.z', 'wb').write(zlib.compress(open('sr.tar', 'rb').read(), 9))")
 "$emu" push "$t/sr.z" /tmp/sr.z >/dev/null || { echo "push failed" >&2; exit 1; }
-"$emu" exec 'cd /tmp && rm -rf sr && python -c "import zlib; open(\"sr.tar\", \"wb\").write(zlib.decompress(open(\"sr.z\", \"rb\").read()))" && tar xf sr.tar && rm sr.tar sr.z && cp -r /navi/g80apps/surround sr/app && cp -r sr/lib/* sr/app/lib/ && chmod -R a+rX sr && SR_APP=/tmp/sr/app python sr/emulator_voice.py' 170 | tee "$D/build/voice.txt"
+"$emu" exec 'cd /tmp && rm -rf sr && python -c "import zlib; open(\"sr.tar\", \"wb\").write(zlib.decompress(open(\"sr.z\", \"rb\").read()))" && tar xf sr.tar && rm sr.tar sr.z && cp -r /navi/g80apps/surround sr/app && cp -r sr/lib/* sr/app/lib/ && chmod -R a+rX sr && SR_APP=/tmp/sr/app python sr/emulator_voice.py; rm -f /tmp/g80surround.sock' 170 | tee "$D/build/voice.txt"        # the socket is root's: the launcher's user could not replace it
 grep -q 'RESULT .* 0 failed' "$D/build/voice.txt"

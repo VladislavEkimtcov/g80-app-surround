@@ -224,11 +224,11 @@ class Output(object):
 class CarLog(cp_music.SourceLog):
     """cp_music.SourceLog, and ('power', 1 | 0, 0): the car is switched on or off. Its stand-by app writes both events with
     two spaces after "::"; the "EVT_ACC_CHANGED =>" lines before them name the wrong one (car logs of 2026-12-11 and 16).
-    ('back', 0, 0): BACK left an app of the car; ('home', 0, 0): the home screen comes.
+    ('back', 0, 0): BACK left an app of the car; ('left', 0, 0): its Settings leave the screen.
     ('same', n, 0): the car was asked for the source it thinks is on already, and then sends nothing to MICOM (n: its number)."""
     SAME = re.compile(br'MainAudioPathChange --> ucAvModeState\[(\w+)\], m_ucCurrentMicomAVMode\[(\w+)\]')
     POWER = b'NotifyFromUIStateManagerCommon ::  EVT_POWER_STATE_NORMAL_O'
-    BACK, HOME = b':: OnHandleBackKey [', b'NotifyFromUIStateManagerGeneric :: EVT_REQUEST_PRE_FG'
+    BACK, LEFT = b':: OnHandleBackKey [', b'EVT_REQUEST_BG START'
 
     def _parse(self, data):
         out = []
@@ -238,8 +238,8 @@ class CarLog(cp_music.SourceLog):
                 out.append(('power', int(line[i + len(self.POWER):i + len(self.POWER) + 1] == b'N'), 0))
             elif self.BACK in line:
                 out.append(('back', 0, 0))
-            elif self.HOME in line and b'AppHomeMenu' in line:
-                out.append(('home', 0, 0))
+            elif self.LEFT in line and b'AppSettings' in line:
+                out.append(('left', 0, 0))
             elif b'MainAudioPathChange -->' in line:
                 m = self.SAME.search(line)
                 if m and m.group(1) == m.group(2):
@@ -265,6 +265,7 @@ class Engine(object):
     # going on by itself after the start of the car
     ASK_S, ASK_OFF_S = 1.5, 5.0          # between two questions to the car
     SETTLED_S = 3.0                      # its source has been the same for so long
+    NONE_S = 20.0                        # the car names no source for so long: it has none to play, and we go on
     AUTO_MAX_S = 180.0                   # no answer for so long (with the car on): given up
     BOOT_S = 20.0                        # so long afterwards the car setting its own source again is its start, not the driver
     WAKE_S = 5.0                         # the car is on again: whatever source it sets within this is its own doing
@@ -324,6 +325,7 @@ class Engine(object):
         self.auto = None                 # when the wait for the car began: the music is to go on by itself
         self.auto_ask = self.auto_heard = None
         self.auto_src = None             # (source, since when)
+        self.auto_log = None             # what the car's log named last, also 0x00: nothing
         self.power = None                # 'on', 'off' as sr_car.py said it; None: not known
         self.boot_until = self.wake_until = -1e9
         self.off_at = None               # the car was switched off while we play
@@ -467,12 +469,14 @@ class Engine(object):
     def _auto(self, now):
         """Has the car set its own source? Then play. A disc is left alone, and nothing plays while the car is off."""
         if self.auto_ask is None:
-            self.source.start()                                  # from here on its log is read as it grows
+            self.auto_log = self.source.start()                  # from here on its log is read as it grows
             self.watching = True
         self._may(now)                                           # asked at once: a phone that starts by itself comes second
         for kind, a, b in self.source.poll():
-            if kind in ('back', 'home'):
+            if kind in ('back', 'left'):
                 self._car(kind, a, b, now)
+            elif kind == 'main' and a == 0:
+                self.auto_src, self.auto_log = None, (0, 0)
             elif kind == 'main' and a not in cp_music.TRANSIENT and a not in (cp_snd.OURS, 0xFF):
                 if self.auto_src is None or self.auto_src[0] != a:
                     self.auto_src = (a, now)
@@ -495,6 +499,10 @@ class Engine(object):
             elif now - self.auto > self.AUTO_MAX_S:
                 self._auto_end('no word whether the car is on', True)
             return
+        if self.auto_src is None and self.auto_log is not None and now - self.auto >= self.NONE_S:
+            # the power went while we played: the unit goes back to the Jukebox, which is us, finds no music there and
+            # sets source 0x00, nothing. That is then what it gets back (emulator, 2026-12-24)
+            self.auto_src = (self.auto_log[0], now - self.SETTLED_S)
         if self.auto_src is None or self.mix_open or now - self.auto_src[1] < self.SETTLED_S:
             if now - self.auto > self.AUTO_MAX_S:
                 self._auto_end('the car did not say what it plays', True)
@@ -747,16 +755,16 @@ class Engine(object):
         if kind == 'power':
             self._switched(a, now)
             return
-        if kind in ('back', 'home'):
-            # from its Settings the car goes to the home screen on BACK, not to the app that opened them, as it does for its radio.
-            # The two lines come from two programs, in either order. HOME alone is the driver's wish.
+        if kind in ('back', 'left'):
+            # from its Settings the car goes on BACK to its home screen or its radio, not to the app that opened them. Left
+            # without BACK (HOME, a source button) is the driver's wish. Two programs write the two lines, in either order.
             if now < self.sound_until:
                 self.left[kind] = now
-                if abs(self.left.get('back', -1e9) - self.left.get('home', 1e9)) < self.PAIR_S:
+                if abs(self.left.get('back', -1e9) - self.left.get('left', 1e9)) < self.PAIR_S:
                     self.sound_until, self.left = -1e9, {}
                     if self.come_back is not None:
                         self.come_back()
-                elif kind == 'home':
+                elif kind == 'left':
                     self.sound_until = min(self.sound_until, now + self.PAIR_S)
             return
         if kind == 'chose':                                      # asked by voice: the car sends the same for "SiriusXM" over

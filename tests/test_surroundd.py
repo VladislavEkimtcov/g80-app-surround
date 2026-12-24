@@ -404,6 +404,30 @@ class Car(unittest.TestCase):
         self.run_for(0.2)
         self.assertEqual((self.st()[1], self.st()[8]), ('stop', 'other'))
 
+    def test_goes_on_when_the_car_has_no_source(self):
+        # the power went while we played: the unit goes back to the Jukebox, finds it empty, sets 0x00 and stays there
+        for start, ev in (((0, 0), []), ((0xB0, 0), [('main', 0x61, 0), ('main', 0, 0)]), ((0xB0, 0), [('main', 0xB0, 0), ('main', 0, 0)])):
+            self.outs[:], self.src.base = [], start
+            self.e.restore(self.saved(), True)
+            self.run_for(1)
+            self.src.ev = list(ev)
+            self.run_for(17)
+            self.assertEqual((self.st()[1], self.outs), ('stop', []))
+            self.run_for(4)
+            self.assertEqual(self.st()[1], 'play')
+            self.assertEqual(self.snd.sent[-3:-1], ['base 0x00 0', 'main 1'])
+            self.e.command('stop')
+            self.run_for(2)
+            self.assertIn('main 0', self.snd.sent[-3:])
+        # it says nothing at first, then it has one: that one
+        self.outs[:], self.src.base = [], (0, 0)
+        self.e.restore(self.saved(), True)
+        self.src.ev = [('main', 0, 0)]
+        self.run_for(10)
+        self.src.ev = [('main', 0x10, 0)]
+        self.run_for(4)
+        self.assertEqual((self.st()[1], self.snd.sent[-3:-1]), ('play', ['base 0x10 0', 'main 1']))
+
     def test_waits_for_the_ignition(self):
         self.e.restore(self.saved(), True)
         self.e.car.power = 'off'
@@ -480,19 +504,19 @@ class Car(unittest.TestCase):
         self.assertEqual(self.e.car.sent, ['sound'])
         came = []
         self.e.come_back = lambda: came.append(1)
-        self.src.ev = [('back', 0, 0), ('home', 0, 0)]           # BACK: to us again
+        self.src.ev = [('back', 0, 0), ('left', 0, 0)]           # BACK: to us again
         self.run_for(0.3)
         self.assertEqual(came, [1])
-        self.src.ev = [('back', 0, 0), ('home', 0, 0)]           # later ones are not our business
+        self.src.ev = [('back', 0, 0), ('left', 0, 0)]           # later ones are not our business
         self.run_for(0.3)
         self.e.command('car\tsound')
-        self.src.ev = [('home', 0, 0)]                           # HOME stays HOME
+        self.src.ev = [('left', 0, 0)]                           # HOME stays HOME
         self.run_for(4)
-        self.src.ev = [('back', 0, 0), ('home', 0, 0)]
+        self.src.ev = [('back', 0, 0), ('left', 0, 0)]
         self.run_for(0.3)
         self.assertEqual(came, [1])
         self.e.command('car\tsound')
-        self.src.ev = [('home', 0, 0)]                           # the lines of two programs, the other way round
+        self.src.ev = [('left', 0, 0)]                           # the lines of two programs, the other way round
         self.run_for(0.6)
         self.src.ev = [('back', 0, 0)]
         self.run_for(0.3)
@@ -851,13 +875,15 @@ class CarTalk(unittest.TestCase):
                     a + b'  EVT_POWER_STATE_NORMAL_ON / EVT_POWER_STATE_LOGIC_ON\n' +
                     a + b'  EVT_POWER_STATE_NORMAL_OFF / EVT_POWER_STATE_LOGIC_OFF\n' +
                     b'Dec 23 22:02:47 localhost UIStateManagerDaemon[402]:  High      :: OnHandleBackKey [1]\n' +
-                    b'Dec 23 22:02:47 localhost AppHomeMenu[607]:  High      :: NotifyFromUIStateManagerGeneric :: EVT_REQUEST_PRE_FG (22:2:47)\n' +
+                    b'Dec 24 09:06:57 localhost AppHomeMenu[607]:  High      :: NotifyFromUIStateManagerGeneric :: EVT_REQUEST_PRE_FG (9:6:57)\n' +
+                    b'Dec 24 09:06:57 localhost AppSettings[938]:  High      :: #### EVT_REQUEST_BG START display = 1\n' +
+                    b'Dec 24 09:06:57 localhost AppSettings[938]:  High      :: #### EVT_REQUEST_BG END display = 1\n' +
                     b'Nov 23 13:47:57 localhost UIStateManagerDaemon[326]:  High      :: QAudioStateManager::MainAudioPathChange --> ucAvModeState[31], m_ucCurrentMicomAVMode[0], Mute[0] TIME[13:47:55.158]\n' +
                     b'Nov 23 13:48:20 localhost UIStateManagerDaemon[326]:  High      :: QAudioStateManager::MainAudioPathChange --> ucAvModeState[31], m_ucCurrentMicomAVMode[31], Mute[0] TIME[13:48:00.756]\n' +
                     b'Dec 24 07:35:43 localhost UIStateManagerDaemon[378]:  High      :: OnHandleVehicleVRCommand C[100]\n' +
                     b'Dec 11 18:19:37 localhost MMus[350]:  High      :: [00.750295] [350] MW to Micom(6) : 01 10 00 02 b0 00 \n')
             f.flush()
-            self.assertEqual(c.poll(), [('power', 1, 0), ('power', 0, 0), ('back', 0, 0), ('home', 0, 0), ('same', '31', 0), ('chose', 100, 0), ('main', 0xB0, 0)])
+            self.assertEqual(c.poll(), [('power', 1, 0), ('power', 0, 0), ('back', 0, 0), ('left', 0, 0), ('same', '31', 0), ('chose', 100, 0), ('main', 0xB0, 0)])
             self.assertEqual(c.start(), (0xB0, 0))
 
 

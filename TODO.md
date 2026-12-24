@@ -5,7 +5,8 @@
 - **A lost iPhone may stop us (seen once, 2026-12-23):** when the cable drops, CarPlay lets the iPhone go back to the car for a moment. The car took it
   for an iPod and switched to it (source 0x41), then to FM (0x10). For us that is a source chosen by the driver, so the music stops. The second drop of
   the same drive did not do it. `sound_log.txt` of the next drive shows it; then: 0x41 that is gone (0x00) within seconds is not the driver's choice.
-- **Car, 0.2.0:** resume after the start (when does the car set its own source?), Sound Settings, Cover Flow's speed: the app's log
+- **Car, 0.2.0:** resume after the start (emulator: after a power cut with our music on, the unit ends at source 0x00, nothing, and we go on 20 s
+  later; what does the car set, and when?), Sound Settings, Cover Flow's speed: the app's log
   says "cover flow: N frames, drawing X ms, N late", the launcher's log "going on by itself: ...".
 - **A converter app would be nice** (owner, 2026-12-23; a note, nothing is to be built yet): on the computer, drop in discs or files, see covers
   and titles, get `Surround/` folders on the card. `tools/surround_pack.py`, `tools/flowgen.c` and `tools/flow_card.py` do the work today.

@@ -6,7 +6,8 @@ songs, Now Playing. The music goes on behind other apps (CarPlay): the player is
 Free, MIT. Not connected with Genesis, Hyundai, Harman, Dolby, DTS or Apple.
 
 **On a car** (2017 G80, 17-speaker Lexicon, December 2026): AC-3 and DTS from files play in 5.1, with CarPlay running beside them. The changes of
-0.4.0 (giving way when you ask for SiriusXM by voice, the bubbles in the middle, the new voice of the sound check) are tested in the emulator, not yet
+0.4.0 (giving way when you ask for SiriusXM by voice, going on after a start at which the car has no source of its own, BACK from the car's Sound
+screen, the bubbles in the middle, the new voice of the sound check) are tested in the emulator, not yet
 in a car. Before a format plays for the first time, the sound check has each speaker say its name, at low volume, and keeps what you answer. If the
 amplifier does not decode a format, the car mixes it down to stereo.
 
