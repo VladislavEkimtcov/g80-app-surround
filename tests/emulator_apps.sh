@@ -74,6 +74,13 @@ menu() {
     s0=$(lines /usr_data/g80/log/shell.log); key ccp_back 1; until_guest 40 "tail -n +$((s0 + 1)) /usr_data/g80/log/shell.log | grep -q 'FG response'"; shot 8_back
     gx "grep -E 'FG response sent|BG request' /usr_data/g80/log/shell.log | tail -1" | grep -q 'FG response' && ok "BACK returns to Apps (picture 8)" || bad "BACK does not return: $(gx "tail -4 /usr_data/g80/log/shell.log")"
     gx "$SRC" | grep -q ' 61 ' && ok "the music went on" || bad "the source changed: $(gx "$SRC")"
+    echo "== Minimize"
+    s0=$(lines $LL); key ccp_menu 1.5; jog 1; shot 8b_minimize; key ccp_push 1
+    until_guest 6 "tail -n +$((s0 + 1)) $LL | grep -q 'closed surround'" && ok "the screen closes" || bad "it stays: $(gx "tail -4 $LL")"
+    sleep 4; shot 8c_grid; gx "$SRC" | grep -q ' 61 ' && gx 'pgrep aplay' | grep -q . && ok "the music plays on" || bad "no music: $(gx "$SRC; tail -4 $LL")"
+    open_tile surround 'ready surround after' && ok "its tile opens it" || bad "it did not open: $(gx "tail -5 $LL")"
+    sleep 2; key ccp_push 1.5; shot 8d_where_it_was        # must show Now Playing
+    gx "$SRC" | grep -q ' 61 ' && ok "still playing" || bad "the source changed: $(gx "$SRC")"
 }
 
 SP=/rw_data/tmp/speaker

@@ -2,6 +2,7 @@
 
 - **Car, 0.4.0:** "SiriusXM" by voice over our music gets the sound; a cancelled command gives ours back; `sound_log.txt` on the card says what
   happened.
+- **Car, after 0.4.0:** Minimize in the side menu (emulator: the music plays on, the tile opens Now Playing again).
 - **A lost iPhone may stop us (seen once, 2026-12-23):** when the cable drops, CarPlay lets the iPhone go back to the car for a moment. The car took it
   for an iPod and switched to it (source 0x41), then to FM (0x10). For us that is a source chosen by the driver, so the music stops. The second drop of
   the same drive did not do it. `sound_log.txt` of the next drive shows it; then: 0x41 that is gone (0x00) within seconds is not the driver's choice.

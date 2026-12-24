@@ -280,11 +280,11 @@ L="$F"; run m <<'S'
 parked 1
 wait 800
 key menu press
-expect-title menu 0 of 3
+expect-title menu 0 of 4
 shot 38_menu
-key jog press 1
+key jog press 2
 key push press
-expect-title menu 1 of 3
+expect-title menu 2 of 4
 key menu press
 expect-title main 0
 key jog press 1
@@ -304,14 +304,14 @@ key push press
 key push press
 wait 300
 tap 1230 36
-expect-title menu 0 of 7
+expect-title menu 0 of 8
 shot 42_menu_playing
 key jog press 9
-expect-title menu 6 of 7
+expect-title menu 7 of 8
 key push press
 wait 300
 key menu press
-expect-title menu 0 of 6
+expect-title menu 0 of 7
 tap 300 300
 key back press
 key back press
@@ -320,6 +320,60 @@ key back press
 S
 python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["resume"] == 0 and d["song"].endswith("/9/01 a.ac3")' "$T/data/surround.json" || fail "surround.json: $(cat -v "$T/data/surround.json")"
 grep -h 'cover flow:' "$T"/log/* || fail "no Cover Flow report"
+echo "== Minimize: the screen closes, the next start goes back to where it was, once"
+run w <<'S'
+parked 1
+wait 200
+key jog press 2
+key push press
+key jog press 3
+key push press
+expect-title tracks 0
+key menu press
+expect-title menu 0 of 4
+key jog press 1
+shot 45_minimize
+key push press
+S
+grep -q '^back-unhandled' "$T/run/w/proto.txt" || fail "Minimize must end in back-unhandled"
+grep -q '"screens": "9 9 ' "$T/data/surround.json" || fail "Minimize keeps no screens: $(cat -v "$T/data/surround.json")"
+run x <<'S'
+parked 1
+wait 300
+shot 46_back_where_it_was
+key jog press 1
+expect-title tracks 0
+key back press
+expect-title flow 3
+key back press
+expect-title main 2
+key jog press -2
+key push press
+tap 641 233
+wait 200
+key menu press
+key jog press 1
+key push press
+S
+run y <<'S'
+parked 1
+wait 200
+shot 47_back_in_search
+key back press
+expect-title main 0
+key push press
+expect-title search 0
+key back press
+key back press
+S
+run z <<'S'
+parked 1
+wait 200
+key jog press 1
+expect-title main 1
+key back press
+S
+grep -q '"screens"' "$T/data/surround.json" && fail "the screens are kept after they were used"
 echo "== no music"
 L="$T/none"; run c <<'S'
 parked 1

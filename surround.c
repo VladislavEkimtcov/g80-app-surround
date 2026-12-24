@@ -94,6 +94,8 @@ typedef struct {
     /* side menu */
     int menu, menu_sel, menu_it[8], menu_n;
     int resume;                 /* go on by itself after the start of the car */
+    int min;                    /* 1: Minimize was picked; 2: opened again where it was, the player's list is not here yet */
+    char min_at[600], min_q[64];        /* the screens Minimize left, as in surround.json; the search */
 } app;
 
 static screen *top(app *p) { return &p->st[p->depth]; }
@@ -1044,14 +1046,15 @@ static void draw_search(app *p, cairo_t *cr)
 }
 
 /* ---------------------------------------------------------------- the side menu, as the factory's sound sources have it */
-enum { MI_SOUND, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_CHECK, MI_STOP };
+enum { MI_SOUND, MI_MIN, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_CHECK, MI_STOP };
 #define MN_W 600
-#define MN_ROW ((H - TOP) / 7)   /* all lines at once */
+#define MN_ROW ((H - TOP) / 8)   /* all lines at once */
 
 static void menu_items(app *p)
 {
     int n = 0, *it = p->menu_it;
     it[n++] = MI_SOUND;
+    it[n++] = MI_MIN;
     if (top(p)->type == S_NOW) { if (cur_song(p) >= 0) it[n++] = MI_ALBUM; } else if (p->nq) it[n++] = MI_NOW;
     if (p->nq) { it[n++] = MI_SHUFFLE; it[n++] = MI_REPEAT; }
     it[n++] = MI_RESUME;
@@ -1063,7 +1066,7 @@ static void menu_items(app *p)
 
 static void draw_menu(app *p, cairo_t *cr)
 {
-    static const char *const T[] = { "Sound Settings", "Now Playing", "Go to Album", "Shuffle", "Repeat", "Resume Playback", "Sound Check", "Stop Music" };
+    static const char *const T[] = { "Sound Settings", "Minimize", "Now Playing", "Go to Album", "Shuffle", "Repeat", "Resume Playback", "Sound Check", "Stop Music" };
     static const char *const REP[] = { "Off", "All", "One Song" };
     double x = W - MN_W;
     menu_items(p);
@@ -1103,7 +1106,7 @@ static void draw_menu(app *p, cairo_t *cr)
         } else if (it == MI_REPEAT) {
             const char *v = REP[p->ps.repeat < 0 || p->ps.repeat > 2 ? 0 : p->ps.repeat];
             g80_text(cr, G80_FONT_REGULAR, 32, rx - g80_text_width(cr, G80_FONT_REGULAR, 32, v), y + MN_ROW / 2 + 11, sel ? G80_COL_TEXT : G80_COL_TEXT2, v);
-        } else if (it != MI_STOP) {
+        } else if (it != MI_STOP && it != MI_MIN) {
             g80_set_color(cr, sel ? G80_COL_TEXT : 0x6d7884ffu);
             cairo_set_line_width(cr, 5);
             cairo_move_to(cr, rx - 14, y + MN_ROW / 2 - 14); cairo_line_to(cr, rx, y + MN_ROW / 2); cairo_line_to(cr, rx - 14, y + MN_ROW / 2 + 14);
@@ -1417,6 +1420,55 @@ static void menu_open(app *p, int on)
     g80_redraw(p->a);
 }
 
+/* Minimize: the screen closes as after BACK from the main menu, and the music goes on, for it is the service that plays. The app is
+ * not "resident" (spec 30 §5.1) on purpose: CarPlay may only come over an app that is not (§5.5). So it keeps its screens in
+ * surround.json, and the next start goes back to them, once. */
+static void minimize(app *p)
+{
+    int n = snprintf(p->min_at, sizeof p->min_at, "%d %d %d %d", p->lib.nalbums, p->lib.nsongs, p->kb_zone, p->depth);
+    for (int i = 0; i <= p->depth; i++) {
+        const screen *s = &p->st[i];
+        n += snprintf(p->min_at + n, sizeof p->min_at - (size_t)n, " %d %d %d %d", s->type, s->arg, i ? s->sel : p->main_items[s->sel], (int)s->scroll);
+    }
+    snprintf(p->min_q, sizeof p->min_q, "%s", p->sr_q);
+    p->min = 1;
+    save(p);
+    g80_back_unhandled(p->a);
+}
+
+static void restore(app *p)             /* after main_menu(); another library than then: the main menu */
+{
+    const char *t = p->min_at;
+    int al, so, zone, depth, k = 0;
+    screen st[8];
+    memset(st, 0, sizeof st);
+    if (sscanf(t, "%d %d %d %d%n", &al, &so, &zone, &depth, &k) != 4 || al != p->lib.nalbums || so != p->lib.nsongs || depth < 0 || depth > 7) return;
+    snprintf(p->sr_q, sizeof p->sr_q, "%s", p->min_q);
+    if (p->sr_q[0]) p->sr_nres = sr_lib_search(&p->lib, p->sr_q, p->sr_hits, p->sr_cap);
+    for (int i = 0; i <= depth; i++) {
+        screen *s = &st[i];
+        int y;
+        t += k;
+        if (sscanf(t, "%d %d %d %d%n", &s->type, &s->arg, &s->sel, &y, &k) != 4 || (i ? s->type <= S_MAIN || s->type >= S_CHECK : s->type != S_MAIN)) return;
+        s->scroll = y;
+        if (s->arg < 0 || (s->type == S_ARTIST && s->arg >= p->lib.nartists) || (s->type == S_TRACKS && s->arg >= al)) return;
+        if (!i) {
+            int m = s->sel;
+            s->sel = 0;
+            for (int j = 0; j < p->main_n; j++) if (p->main_items[j] == m) s->sel = j;
+            continue;
+        }
+        int n = s->type == S_NOW ? B_N : s->type == S_FLOW ? al : count(p, s);
+        if (s->sel < 0 || s->sel >= n) s->sel = 0;
+        if (s->type == S_FLOW) p->flow = s->sel;
+    }
+    memcpy(p->st, st, sizeof st);
+    p->depth = depth;
+    p->kb_zone = zone || !p->sr_nres;
+    if (top(p)->type != S_NOW && top(p)->type != S_FLOW) clamp_scroll(p);
+    p->min = 2;
+}
+
 static void menu_press(app *p, int i)
 {
     menu_items(p);
@@ -1436,6 +1488,7 @@ static void menu_press(app *p, int i)
         if (sr_up(p->link)) sr_send(p->link, "car\tsound");
         else bubble(p, "The player is not ready yet. Try again in a moment.", 3500);
         break;
+    case MI_MIN: minimize(p); break;
     case MI_NOW: go_now(p); break;
     case MI_ALBUM: if (s >= 0) go(p, S_TRACKS, p->lib.songs[s].album, p->lib.songs[s].no - 1); break;
     case MI_CHECK: if (top(p)->type != S_SETTINGS) go(p, S_SETTINGS, 0, 0); break;
@@ -1512,6 +1565,7 @@ static void on_item(void *ud, int i, int n, const char *path)
         p->nq = p->q ? n : 0;
         for (int k = 0; k < p->nq; k++) p->q[k] = -1;
         main_menu(p);
+        if (p->min == 2) { p->min = 0; if (!n && top(p)->type == S_NOW) leave(p); }     /* nothing to show there any more */
     } else if (i < p->nq) p->q[i] = sr_lib_find(&p->lib, path, i && p->q[i - 1] >= 0 ? p->q[i - 1] + 1 : -1);
 }
 
@@ -1743,14 +1797,18 @@ static void on_parked(g80_app *a, int parked, void *ud) { (void)a; g80_safety_on
 /* ---------------------------------------------------------------- what is kept */
 static void save(app *p)
 {
-    char f[600], b[2600], q[2200] = "";      /* g80j_quote appends */
+    char f[600], b[3600], q[2200] = "", m[900] = "";      /* g80j_quote appends */
     int s = cur_song(p);
     if (s >= 0 && !p->ps.shuffle && p->nq == p->lib.albums[p->lib.songs[s].album].n) {
         snprintf(p->last_path, sizeof p->last_path, "%s", p->lib.songs[s].path);
         p->last_pos = pos_now(p);
     }
     g80j_quote(q, sizeof q, p->last_path);
-    int n = snprintf(b, sizeof b, "{\"ac3\": %d, \"dts\": %d, \"song\": %s, \"pos\": %.1f, \"resume\": %d}\n", p->routes[0], p->routes[1], q, p->last_pos, p->resume);
+    if (p->min == 1) {
+        snprintf(m, sizeof m, ", \"screens\": \"%s\", \"search\": ", p->min_at);
+        g80j_quote(m, sizeof m, p->min_q);
+    }
+    int n = snprintf(b, sizeof b, "{\"ac3\": %d, \"dts\": %d, \"song\": %s, \"pos\": %.1f, \"resume\": %d%s}\n", p->routes[0], p->routes[1], q, p->last_pos, p->resume, m);
     if (n > 0 && n < (int)sizeof b && g80_save_path(p->a, "surround.json", f, sizeof f)) g80_write_atomic(f, b, (size_t)n);
 }
 
@@ -1765,6 +1823,8 @@ static void load(app *p)
     p->resume = g80j_getn(j, "resume", 1) != 0;
     const char *s = g80j_gets(j, "song", "");
     if (sr_lib_find(&p->lib, s, -1) >= 0) { snprintf(p->last_path, sizeof p->last_path, "%s", s); p->last_pos = g80j_getn(j, "pos", 0); }
+    snprintf(p->min_at, sizeof p->min_at, "%s", g80j_gets(j, "screens", ""));
+    snprintf(p->min_q, sizeof p->min_q, "%s", g80j_gets(j, "search", ""));
     g80j_free(j);
     free(t);
 }
@@ -1816,6 +1876,7 @@ int main(int argc, char **argv)
     p->link = sr_link_new(sock ? sock : "/tmp/g80surround.sock", g80_headless(a) && getenv("G80_SURROUND_FAKE"));
     if (!p->link) return 1;
     main_menu(p);
+    restore(p);
     g80_timer_add(a, 20, 100, 0, poll_link, p);
     g80_timer_add(a, 5000, 5000, 0, slide, p);
     g80_callbacks cb;

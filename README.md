@@ -19,7 +19,8 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 ## In the app
 
 - **Resume Playback** (on by default): when the car starts, the music goes on where it was, unless you had stopped it or chosen another source.
-- **Side menu** (MENU, or the three lines at the top right): the car's own Sound Settings, shuffle, repeat, Resume Playback, sound check.
+- **Side menu** (MENU, or the three lines at the top right): the car's own Sound Settings, Minimize, shuffle, repeat, Resume Playback, sound check.
+- **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
 - **Search:** touch the keys, or turn the dial through them and push.
 
 ## Music
