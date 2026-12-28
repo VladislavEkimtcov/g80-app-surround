@@ -68,14 +68,14 @@ menu() {
     shot 5_now
     echo "== the side menu"
     key ccp_menu 1.5; shot 6_menu
-    s0=$(lines $L); key ccp_push 4; shot 7_sound
+    s0=$(lines $L); jog 1; key ccp_push 4; shot 7_sound
     gx "tail -n +$((s0 + 1)) $L | grep -a -iE 'AppSettings|SETTINGS_SOUND|SOFT_SETTINGS|cmd *: *221' | head -12" | tee "$EV/sound.txt"
     [ -s "$EV/sound.txt" ] && ok "the car's settings answer (picture 7)" || bad "nothing in the log: $(gx "grep 'surround' $LL | tail -5")"
     s0=$(lines /usr_data/g80/log/shell.log); key ccp_back 1; until_guest 40 "tail -n +$((s0 + 1)) /usr_data/g80/log/shell.log | grep -q 'FG response'"; shot 8_back
     gx "grep -E 'FG response sent|BG request' /usr_data/g80/log/shell.log | tail -1" | grep -q 'FG response' && ok "BACK returns to Apps (picture 8)" || bad "BACK does not return: $(gx "tail -4 /usr_data/g80/log/shell.log")"
     gx "$SRC" | grep -q ' 61 ' && ok "the music went on" || bad "the source changed: $(gx "$SRC")"
     echo "== Minimize"
-    s0=$(lines $LL); key ccp_menu 1.5; jog 1; shot 8b_minimize; key ccp_push 1
+    s0=$(lines $LL); key ccp_menu 1.5; shot 8b_minimize; key ccp_push 1
     until_guest 6 "tail -n +$((s0 + 1)) $LL | grep -q 'closed surround'" && ok "the screen closes" || bad "it stays: $(gx "tail -4 $LL")"
     sleep 4; shot 8c_grid; gx "$SRC" | grep -q ' 61 ' && gx 'pgrep aplay' | grep -q . && ok "the music plays on" || bad "no music: $(gx "$SRC; tail -4 $LL")"
     open_tile surround 'ready surround after' && ok "its tile opens it" || bad "it did not open: $(gx "tail -5 $LL")"

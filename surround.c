@@ -1051,8 +1051,8 @@ enum { MI_SOUND, MI_MIN, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_
 static void menu_items(app *p)
 {
     int n = 0, *it = p->menu_it;
-    it[n++] = MI_SOUND;
     it[n++] = MI_MIN;
+    it[n++] = MI_SOUND;
     if (top(p)->type == S_NOW) { if (cur_song(p) >= 0) it[n++] = MI_ALBUM; } else if (p->nq) it[n++] = MI_NOW;
     if (p->nq) { it[n++] = MI_SHUFFLE; it[n++] = MI_REPEAT; }
     it[n++] = MI_RESUME;

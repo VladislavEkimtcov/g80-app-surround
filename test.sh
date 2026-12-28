@@ -329,7 +329,6 @@ key push press
 expect-title tracks 0
 key menu press
 expect-title menu 0 of 4
-key jog press 1
 shot 45_minimize
 key push press
 S
@@ -350,7 +349,6 @@ key push press
 tap 641 233
 wait 200
 key menu press
-key jog press 1
 key push press
 S
 run y <<'S'
