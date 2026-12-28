@@ -11,7 +11,13 @@ typedef struct {
 } sr_status;
 
 typedef struct sr_link sr_link;
-typedef void (*sr_item_fn)(void *ud, int i, int n, const char *path);   /* one queue entry; i == -1: the list starts (n entries) */
+/* What the player says about its list. gen: which list it is about (sr_send "clear\tGEN" names a new one).
+ * SR_LIST: the list starts: n entries, the first i of them the album's, the others queued by the driver (s: NULL)
+ * SR_SONG: entry i is the song s (a path)
+ * SR_NEW:  the same, for a song the driver queued since
+ * SR_UP:   the driver's queue, in its order: s = "I I ..." */
+enum { SR_LIST, SR_SONG, SR_NEW, SR_UP };
+typedef void (*sr_item_fn)(void *ud, int kind, int gen, int i, int n, const char *s);
 
 sr_link *sr_link_new(const char *path, int fake);
 void sr_link_free(sr_link *l);

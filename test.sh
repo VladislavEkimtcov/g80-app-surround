@@ -11,6 +11,7 @@ echo "== player"
 mkdir -p "$D/build"
 python3 -W ignore "$D/tests/test_surroundd.py" >"$D/build/player.log" 2>&1 & PLAYER=$!        # 12 s, beside the rest
 "$D/build.sh" host >/dev/null
+python3 -W ignore "$D/tests/test_both.py" >"$D/build/both.log" 2>&1 & BOTH=$!                  # the screen and the player together, 20 s
 T="$B/screens"; rm -rf "$T"; mkdir -p "$T/app" "$T/lib"
 L="${LIB:-$T/lib}"
 if [ -z "${LIB:-}" ]; then
@@ -328,7 +329,7 @@ key jog press 3
 key push press
 expect-title tracks 0
 key menu press
-expect-title menu 0 of 4
+expect-title menu 0 of 5
 shot 45_minimize
 key push press
 S
@@ -370,6 +371,151 @@ expect-title main 1
 key back press
 S
 grep -q '"screens"' "$T/data/surround.json" && fail "the screens are kept after they were used"
+echo "== the queue: + beside a song, the title bar's button, the buttons, the dial"
+L="$T/lib"; rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+run q <<'S'
+parked 1
+key jog press 2
+key push press
+key jog press 1
+key push press
+expect-title tracks 0
+tap 1225 216
+wait 200
+expect-title tracks 1
+tap 1225 312
+tap 1225 408
+wait 200
+shot 50_queue_added
+tap 1225 216
+wait 200
+tap 1225 216
+wait 200
+tap 1110 36
+expect-title queue 3 0
+shot 51_queue
+tap 300 312
+expect-title queue 3 2
+tap 930 347
+wait 200
+expect-title queue 3 1
+tap 1040 241
+wait 200
+expect-title queue 3 0
+key push press
+expect-title queue 3 button 0 0
+key jog press 1
+expect-title queue 3 button 3 0
+key push press
+wait 200
+expect-title queue 3 button 3 1
+shot 52_queue_dial
+key jog press 1
+key push press
+wait 200
+expect-title queue 2 button 4 1
+key back press
+expect-title queue 2 1
+tap 1040 135
+wait 200
+expect-title now Song 1.04 1
+shot 53_now_from_the_queue
+key jog press 4
+expect-title now Song 1.04 5
+key push press
+expect-title queue 1 0
+tap 1040 559
+wait 200
+expect-title queue 1 0
+shot 54_queue_sure
+wait 4500
+tap 1040 559
+wait 200
+expect-title queue 1 0
+tap 1040 559
+wait 200
+expect-title queue 0 0
+shot 55_queue_empty
+tap 1110 36
+expect-title Song 1.04 1
+key back press
+key back press
+key back press
+S
+run r <<'S'
+parked 1
+key jog press 2
+key push press
+key jog press 1
+key menu press
+expect-title menu 0 of 5
+key jog press 2
+wait 100
+shot 56_menu_add
+key push press
+wait 200
+shot 57_album_added
+key push press
+wait 100
+shot 58_album_in_queue
+key push press
+wait 200
+tap 1110 36
+expect-title queue 8 0
+key back press
+expect-title now Song 1.01 1
+S
+echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+run u <<'S'
+parked 1
+key jog press 4
+key push press
+key jog press 3
+key right press
+wait 200
+key right press
+wait 200
+key right press
+key jog press 1
+key right press
+wait 200
+shot 59_songs_added
+key menu press
+expect-title menu 0 of 7
+key back press
+tap 300 600
+wait 300
+tap 1110 36
+expect-title queue 2 0
+tap 1040 135
+wait 200
+key menu press
+expect-title menu 0 of 8
+key back press
+key back press
+expect-title queue 1 0
+key back press
+key back press
+key back press
+expect-title Song 1.02 6
+wait 100
+shot 60_main_with_queue
+key jog press -4
+key push press
+expect-title queue 1 0
+key back press
+key push press
+key back press
+key jog press -2
+key push press
+tap 678 343
+wait 200
+tap 476 120
+wait 200
+shot 61_search_add
+tap 1110 36
+expect-title queue 2 0
+S
 echo "== no music"
 L="$T/none"; run c <<'S'
 parked 1
@@ -379,6 +525,7 @@ key back press
 S
 echo "== player: the result"
 wait $PLAYER || { cat "$D/build/player.log"; fail "tests/test_surroundd.py"; }
+wait $BOTH || { cat "$D/build/both.log"; fail "tests/test_both.py"; }
 echo "== target build"
 "$D/build.sh" target
 echo "test.sh: all passed"

@@ -1,5 +1,7 @@
 # Open
 
+- **Car and emulator, 0.7.0:** the queue. Tested on the Mac only (screen and service together, with a stand-in for the sound). To look at in the car: is
+  the + easy to hit while driving, does the tilt to the right queue a song, does the queue come back after the car was off.
 - **Car, 0.4.0:** "SiriusXM" by voice over our music gets the sound; a cancelled command gives ours back; `sound_log.txt` on the card says what
   happened.
 - **Car, 0.5.0:** Minimize in the side menu (emulator: the music plays on, the tile opens Now Playing again).

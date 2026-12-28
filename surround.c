@@ -5,6 +5,8 @@
  *   gets it from the launcher, whatever is on the screen)
  *   touch: rows, covers, buttons, the time bar; lists scroll under the finger
  *   MENU, or the three lines at the top right: the side menu (the car's Sound screen, shuffle, resume playback ...)
+ *   the queue: + beside a song (dial: tilt right on it), or the side menu for what is selected; its songs play after the
+ *   current one, then the album goes on. The title bar shows how many wait and opens the queue
  *
  * A format (AC-3, DTS) is played only after the sound check: the names of the six speakers, then one question.
  * Titles for the launcher (test.sh reads them): "main", "albums", "now <song>", ...
@@ -40,12 +42,15 @@
 #define COL_SEL1 0x3f8ff0ffu
 #define COL_SEL2 0x1b5fc4ffu
 
-enum { S_MAIN, S_SEARCH, S_FLOW, S_ALBUMS, S_ARTISTS, S_ARTIST, S_TRACKS, S_SONGS, S_NOW, S_SETTINGS, S_CHECK };
-enum { M_SEARCH, M_NOW, M_FLOW, M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_N };
+enum { S_MAIN, S_SEARCH, S_FLOW, S_ALBUMS, S_ARTISTS, S_ARTIST, S_TRACKS, S_SONGS, S_NOW, S_SETTINGS, S_QUEUE, S_CHECK };
+enum { M_SEARCH, M_NOW, M_FLOW, M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_QUEUE, M_N };       /* kept in surround.json: new ones at the end */
 enum { R_NONE, R_FLAG, R_RAW, R_STEREO };
 #define MB_W 104                /* the menu button in the title bar */
-#define P_MENU 200              /* app.press: the menu button; P_ITEM + i: a line of the menu */
-#define P_ITEM 201
+#define QB_W 132                /* the queue's button beside it */
+#define P_QUEUE 200             /* app.press: the queue's button, the menu button; P_ITEM + i: a line of the menu */
+#define P_MENU 201
+#define P_ITEM 202
+#define QUEUE_MAX 100           /* as in surroundd.py */
 static const char *const ROUTE[] = { "", "flag", "raw", "stereo" };
 static const char *const FMT[] = { "ac3", "dts" };
 static const char *const FMT_NAME[] = { "AC-3", "DTS" };
@@ -65,7 +70,11 @@ typedef struct {
     sr_link *link;
     sr_status ps;
     uint64_t ps_at, up_since;
-    int *q, nq, q_ver;          /* the player's queue as songs of ours (-1: not on this card) */
+    int *q, nq;                 /* the player's list as songs of ours (-1: not on this card) */
+    int own, gen;               /* so many of them are the album's, the others the driver queued; which list this is */
+    int up[QUEUE_MAX], nup;     /* the driver's queue: places in q */
+    int up_id, qu_zone, qu_sel; /* its screen: the selected song (place in q); the dial is on the buttons, on this one */
+    int sure, was_sure, sure_t; /* "Clear all?" was pressed once */
     int routes[2];
     char last_note[20];
     char say[96];                       /* the bubble */
@@ -78,7 +87,7 @@ typedef struct {
     int press;                  /* a Now Playing button under the finger */
     /* sound check */
     int ck_fmt, ck_route, ck_step, ck_ran;   /* step 0 volume, 1 listen, 2 question, 3 result */
-    int *pend, npend, pend_i; int pend_shuffle; double pend_pos;
+    int *pend, npend, pend_i; int pend_shuffle, pend_queue; double pend_pos;
     /* search */
     char sr_q[64];
     sr_hit *sr_hits; int sr_cap, sr_nres;
@@ -276,6 +285,36 @@ static void play_glyph(cairo_t *cr, double cx, double cy, double s, int pause, u
     cairo_fill(cr);
 }
 
+/* lines with a play sign: what plays next */
+static void queue_glyph(cairo_t *cr, double cx, double cy, double s, uint32_t col)
+{
+    g80_set_color(cr, col);
+    for (int i = -1; i <= 1; i++) {
+        double x = i < 0 ? cx - .06 * s : cx - .5 * s;
+        cairo_rectangle(cr, x, cy + i * .34 * s - .06 * s, cx + .5 * s - x, .12 * s);
+        cairo_fill(cr);
+    }
+    cairo_move_to(cr, cx - .5 * s, cy - .58 * s); cairo_line_to(cr, cx - .16 * s, cy - .36 * s); cairo_line_to(cr, cx - .5 * s, cy - .14 * s);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+}
+
+/* + : add to the queue; a tick: it is in the queue */
+static void add_glyph(cairo_t *cr, double cx, double cy, int in, int sel)
+{
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, 25, 0, 2 * M_PI);
+    g80_set_color(cr, in ? sel ? G80_COL_TEXT : COL_SEL1 : sel ? 0xffffff30u : 0x39424dffu);
+    cairo_fill(cr);
+    g80_set_color(cr, in && sel ? COL_SEL2 : G80_COL_TEXT);
+    cairo_set_line_width(cr, 5);
+    if (in) { cairo_move_to(cr, cx - 12, cy); cairo_line_to(cr, cx - 3, cy + 10); cairo_line_to(cr, cx + 13, cy - 10); }
+    else { cairo_move_to(cr, cx - 13, cy); cairo_line_to(cr, cx + 13, cy); cairo_move_to(cr, cx, cy - 13); cairo_line_to(cr, cx, cy + 13); }
+    cairo_stroke(cr);
+}
+
+static int queue_button(const app *p) { int t = p->st[p->depth].type; return t != S_CHECK && (p->nup || t == S_QUEUE); }
+
 static void top_bar(app *p, cairo_t *cr, const char *t)
 {
     cairo_pattern_t *g = cairo_pattern_create_linear(0, 0, 0, TOP);
@@ -286,10 +325,22 @@ static void top_bar(app *p, cairo_t *cr, const char *t)
     cairo_fill(cr);
     cairo_pattern_destroy(g);
     double w = g80_text_width(cr, G80_FONT_BOLD, 44, t);
-    if (w > 950) text_cut(cr, G80_FONT_BOLD, 44, 165, 52, 950, G80_COL_TEXT, t);
+    int qb = queue_button(p);
+    if (w > (qb ? 690 : 950)) text_cut(cr, G80_FONT_BOLD, 44, qb ? 40 : 165, 52, 950, G80_COL_TEXT, t);
     else g80_text(cr, G80_FONT_BOLD, 44, (W - w) / 2, 52, G80_COL_TEXT, t);
-    if (active(p)) play_glyph(cr, W - 136, TOP / 2, 30, !playing(p), COL_SEL1);
+    if (active(p)) play_glyph(cr, W - (qb ? QB_W + 130 : 136), TOP / 2, 30, !playing(p), COL_SEL1);
     if (top(p)->type == S_CHECK) return;
+    if (qb) {
+        double x = W - MB_W - QB_W;
+        char n[12];
+        snprintf(n, sizeof n, "%d", p->nup);
+        g80_round_rect(cr, x + 2, 6, QB_W - 4, TOP - 12, 10);
+        g80_set_color(cr, p->press == P_QUEUE ? G80_COL_PRESSED : top(p)->type == S_QUEUE ? 0x1b5fc4ffu : 0x323a45ffu);
+        cairo_fill(cr);
+        double tw = g80_text_width(cr, G80_FONT_BOLD, 34, n), l = x + (QB_W - 48 - tw) / 2;
+        queue_glyph(cr, l + 18, TOP / 2, 36, G80_COL_TEXT);
+        g80_text(cr, G80_FONT_BOLD, 34, l + 48, 48, G80_COL_TEXT, n);
+    }
     if (p->press == P_MENU || p->menu) {
         g80_round_rect(cr, W - MB_W + 8, 6, MB_W - 16, TOP - 12, 10);
         g80_set_color(cr, p->press == P_MENU ? G80_COL_PRESSED : 0x1b5fc4ffu);
@@ -324,6 +375,11 @@ static int album_of_artist(const app *p, int artist, int k)
     return 0;
 }
 
+#define ADD_W 112               /* + at the right end of a song's row */
+#define ADD_W_SR 88             /* the same in the narrow list of the search */
+#define AL_Y 500                /* "Add Album", under the cover */
+#define AL_H 106
+#define QU_LW 800               /* the queue on the left, its buttons on the right */
 #define SR_LW 520               /* search results pane on the left; keyboard on the right */
 #define SR_IN_X 532
 #define SR_IN_Y 84
@@ -345,11 +401,12 @@ static int count(const app *p, const screen *s)
     case S_TRACKS: return p->lib.albums[s->arg].n;
     case S_SONGS: return p->lib.nsongs;
     case S_SETTINGS: return 3;
+    case S_QUEUE: return p->nup;
     default: return 0;
     }
 }
 static double list_x(const screen *s) { return s->type == S_TRACKS ? 440 : 0; }
-static double list_w(const screen *s) { return s->type == S_MAIN ? 640 : s->type == S_SEARCH ? SR_LW : W - list_x(s); }
+static double list_w(const screen *s) { return s->type == S_MAIN ? 640 : s->type == S_SEARCH ? SR_LW : s->type == S_QUEUE ? QU_LW : W - list_x(s); }
 static double max_scroll(const app *p, const screen *s) { double m = count(p, s) * ROW - (H - TOP); return m > 0 ? m : 0; }
 static void clamp_scroll(app *p) { screen *s = top(p); double m = max_scroll(p, s); if (s->scroll > m) s->scroll = m; if (s->scroll < 0) s->scroll = 0; }
 
@@ -365,11 +422,51 @@ static void main_menu(app *p)
 {
     int had = p->main_n ? p->main_items[p->st[0].sel] : -1, n = 0;
     if (p->lib.nalbums) p->main_items[n++] = M_SEARCH;
-    if (p->nq || p->last_path[0]) p->main_items[n++] = M_NOW;
-    for (int i = M_FLOW; i < M_N; i++) if (p->lib.nalbums || i == M_SETTINGS) p->main_items[n++] = i;
+    if (p->ps.i >= 0 || p->last_path[0]) p->main_items[n++] = M_NOW;
+    if (p->nup) p->main_items[n++] = M_QUEUE;
+    for (int i = M_FLOW; i <= M_SETTINGS; i++) if (p->lib.nalbums || i == M_SETTINGS) p->main_items[n++] = i;
     p->main_n = n;
     p->st[0].sel = 0;
     for (int i = 0; i < n; i++) if (p->main_items[i] == had) p->st[0].sel = i;
+}
+
+static int queued(const app *p, int song)       /* its place in the driver's queue, or -1 */
+{
+    for (int i = 0; i < p->nup; i++) if (p->q[p->up[i]] == song) return i;
+    return -1;
+}
+
+/* What line i of a list stands for, as songs *first ... (an album's lie together): how many, 0 if it is nothing to queue */
+static int songs_of(const app *p, const screen *s, int i, int *first)
+{
+    const sr_lib *l = &p->lib;
+    int al = -1;
+    if (i < 0 || i >= (s->type == S_FLOW ? l->nalbums : count(p, s))) return 0;
+    switch (s->type) {
+    case S_TRACKS: *first = l->albums[s->arg].first + i; return 1;
+    case S_SONGS: *first = l->song_az[i]; return 1;
+    case S_SEARCH:
+        if (p->sr_hits[i].kind == SR_HIT_SONG) { *first = p->sr_hits[i].idx; return 1; }
+        if (p->sr_hits[i].kind == SR_HIT_ALBUM) al = p->sr_hits[i].idx;
+        break;
+    case S_ALBUMS: al = l->by_title[i]; break;
+    case S_ARTIST: al = album_of_artist(p, s->arg, i); break;
+    case S_FLOW: al = i; break;
+    }
+    if (al < 0) return 0;
+    *first = l->albums[al].first;
+    return l->albums[al].n;
+}
+static int all_queued(const app *p, int first, int n)
+{
+    for (int i = 0; i < n; i++) if (queued(p, first + i) < 0) return 0;
+    return n > 0;
+}
+/* the width of the + at the end of line i, 0: it has none */
+static int add_w(const app *p, const screen *s, int i)
+{
+    if (s->type == S_TRACKS || s->type == S_SONGS) return ADD_W;
+    return s->type == S_SEARCH && p->sr_hits[i].kind == SR_HIT_SONG ? ADD_W_SR : 0;
 }
 
 typedef struct { char a[300], b[300], r[40]; int art, now, sub; } row;
@@ -383,8 +480,8 @@ static void get_row(app *p, const screen *s, int i, row *r)
     r->sub = 1;
     switch (s->type) {
     case S_MAIN: {
-        static const char *const T[] = { "Search", "Now Playing", "Cover Flow", "Albums", "Artists", "Songs", "Shuffle Songs", "Settings" };
-        snprintf(r->a, sizeof r->a, "%s", p->main_items[i] == M_NOW && !p->nq ? "Continue" : T[p->main_items[i]]);
+        static const char *const T[] = { "Search", "Now Playing", "Cover Flow", "Albums", "Artists", "Songs", "Shuffle Songs", "Settings", "Queue" };
+        snprintf(r->a, sizeof r->a, "%s", p->main_items[i] == M_NOW && p->ps.i < 0 ? "Continue" : T[p->main_items[i]]);
         break;
     }
     case S_SEARCH: {
@@ -404,7 +501,6 @@ static void get_row(app *p, const screen *s, int i, row *r)
             r->art = g->album;
             snprintf(r->a, sizeof r->a, "%s", g->title);
             snprintf(r->b, sizeof r->b, "%s", l->albums[g->album].artist);
-            if (g->secs > 0) mmss(r->r, sizeof r->r, g->secs);
             r->now = cs == h->idx;
             r->sub = 0;
         }
@@ -444,6 +540,16 @@ static void get_row(app *p, const screen *s, int i, row *r)
         r->sub = 0;
         break;
     }
+    case S_QUEUE: {
+        int q = p->q[p->up[i]];
+        const sr_song *g = q >= 0 ? &l->songs[q] : NULL;
+        if (g) r->art = g->album;
+        snprintf(r->a, sizeof r->a, "%s", g ? g->title : "This song is not on the card");
+        if (g) snprintf(r->b, sizeof r->b, "%s", l->albums[g->album].artist);
+        if (g && g->secs > 0) mmss(r->r, sizeof r->r, g->secs);
+        r->sub = 0;
+        break;
+    }
     case S_SETTINGS:
         if (i < 2) {
             static const char *const T[] = { "Not checked yet", "Surround", "Surround", "Stereo: the amplifier does not decode it" };
@@ -476,17 +582,24 @@ static void draw_list(app *p, cairo_t *cr)
         g80_set_color(cr, 0x2b3037ffu);
         cairo_rectangle(cr, x, y + ROW - 1, w, 1);
         cairo_fill(cr);
-        double tx = x + 32, tw = w - 32 - 60;
+        int add = add_w(p, s, i), first = 0;
+        double tx = x + 32, tw = w - 32 - 60, re = x + w - add;         /* re: where the row's text must end */
         if (r.art >= 0) {
             draw_cover(p, cr, r.art, x + 16, y + (ROW - SMALL) / 2, SMALL, 0);
             tx = x + (s->type == S_SEARCH ? 112 : 120);
             tw = w - (tx - x) - (s->type == S_SEARCH ? 52 : 60);
         }
+        if (add) {
+            g80_set_color(cr, sel ? 0xffffff40u : 0x2b3037ffu);
+            cairo_rectangle(cr, re, y + 16, 2, ROW - 33);
+            cairo_fill(cr);
+            add_glyph(cr, re + add / 2 - 5, y + ROW / 2, songs_of(p, s, i, &first) && queued(p, first) >= 0, sel);
+            tw = re - 14 - tx;
+        }
         if (r.r[0]) {
-            double rx = s->type == S_SEARCH ? 20 : 36;
-            double q = g80_text_width(cr, G80_FONT_REGULAR, 30, r.r);
-            g80_text(cr, G80_FONT_REGULAR, 30, x + w - rx - q, y + 59, sel ? G80_COL_TEXT : G80_COL_TEXT2, r.r);
-            tw = x + w - rx - q - 18 - tx;
+            double rx = add ? 18 : 36, q = g80_text_width(cr, G80_FONT_REGULAR, 30, r.r);
+            g80_text(cr, G80_FONT_REGULAR, 30, re - rx - q, y + 59, sel ? G80_COL_TEXT : G80_COL_TEXT2, r.r);
+            tw = re - rx - q - 18 - tx;
         } else if (r.sub) {
             g80_set_color(cr, sel ? G80_COL_TEXT : 0x6d7884ffu);
             cairo_set_line_width(cr, 5);
@@ -724,11 +837,11 @@ static void flow_report(app *p)         /* on leaving: is the car fast enough? *
 }
 
 /* ---------------------------------------------------------------- Now Playing */
-enum { B_PREV, B_PLAY, B_NEXT, B_SHUFFLE, B_REPEAT, B_N };
+enum { B_PREV, B_PLAY, B_NEXT, B_SHUFFLE, B_REPEAT, B_QUEUE, B_N };
 #define NX 500
 #define NW 740
 #define BAR_Y 392
-static void now_btn(int i, double *x, double *y, double *w, double *h) { *w = 136; *h = 112; *x = NX + i * 151; *y = 492; }
+static void now_btn(int i, double *x, double *y, double *w, double *h) { *w = 112; *h = 112; *x = NX + i * 126; *y = 492; }
 
 /* The SDK's bubble lies at the bottom, on the buttons of Now Playing. Ours is in the middle of the screen, above the
  * song's bar (owner, 2026-12-24); what is under it can still be touched, and the next touch or key takes it away. */
@@ -751,13 +864,13 @@ static void draw_now(app *p, cairo_t *cr)
     char t[120], u[40];
     top_bar(p, cr, "Now Playing");
     draw_cover(p, cr, g ? g->album : -1, 48, TOP + 28, BIG, 110);
-    text_cut(cr, G80_FONT_BOLD, 46, NX, 158, NW, G80_COL_TEXT, g ? g->title : "This song is not on the card");
+    text_cut(cr, G80_FONT_BOLD, 46, NX, 158, NW, G80_COL_TEXT, g ? g->title : p->ps.i < 0 ? "Nothing is playing" : "This song is not on the card");
     if (al) {
         text_cut(cr, G80_FONT_REGULAR, 38, NX, 214, NW, G80_COL_TEXT, al->artist);
         if (al->year) snprintf(t, sizeof t, "%.90s, %d", al->title, al->year); else snprintf(t, sizeof t, "%.100s", al->title);
         text_cut(cr, G80_FONT_REGULAR, 32, NX, 262, NW, G80_COL_TEXT2, t);
     }
-    snprintf(t, sizeof t, "%d of %d", p->ps.i + 1, p->nq);
+    if (p->ps.i >= p->own) snprintf(t, sizeof t, "From the queue"); else snprintf(t, sizeof t, "%d of %d", p->ps.i + 1, p->own);
     double x = NX + g80_text(cr, G80_FONT_REGULAR, 30, NX, 334, G80_COL_TEXT2, t) + 24;
     int fmt = g ? sr_is_dts(g->path) : 0;
     snprintf(t, sizeof t, "%s %s", FMT_NAME[fmt], !strcmp(p->ps.route, "stereo") || p->routes[fmt] == R_STEREO ? "stereo" : "5.1");
@@ -786,7 +899,7 @@ static void draw_now(app *p, cairo_t *cr)
     for (int i = 0; i < B_N; i++) {
         double y, h;
         now_btn(i, &x, &y, &w, &h);
-        int sel = top(p)->sel == i, on = i == B_SHUFFLE ? p->ps.shuffle : i == B_REPEAT ? p->ps.repeat : 0;
+        int sel = top(p)->sel == i, on = i == B_SHUFFLE ? p->ps.shuffle : i == B_REPEAT ? p->ps.repeat : p->nup;
         g80_round_rect(cr, x, y, w, h, 14);
         g80_set_color(cr, p->press == i + 1 ? G80_COL_PRESSED : 0x1c2229ffu);
         cairo_fill(cr);
@@ -802,7 +915,8 @@ static void draw_now(app *p, cairo_t *cr)
                 cairo_move_to(cr, bx, cy - 20); cairo_line_to(cr, bx + q * 26, cy); cairo_line_to(cr, bx, cy + 20); cairo_close_path(cr); cairo_fill(cr);
             }
             cairo_rectangle(cr, q > 0 ? cx + 28 : cx - 34, cy - 20, 6, 40); cairo_fill(cr);
-        } else {
+        } else if (i == B_QUEUE) queue_glyph(cr, cx, cy, 58, c);
+        else {
             g80_set_color(cr, c);
             cairo_set_line_width(cr, 6);
             if (i == B_SHUFFLE) {
@@ -821,6 +935,63 @@ static void draw_now(app *p, cairo_t *cr)
                 }
             }
         }
+    }
+}
+
+/* ---------------------------------------------------------------- the queue: a song on the left, what to do with it on the right */
+enum { Q_PLAY, Q_TOP, Q_UP, Q_DOWN, Q_DROP, Q_CLEAR, Q_N };
+static void qu_btn(int i, double *x, double *y, double *w, double *h)
+{
+    static const signed char LINE[] = { 0, 1, 2, 2, 3, 4 };
+    int half = i == Q_UP || i == Q_DOWN;
+    *x = QU_LW + 20 + (i == Q_DOWN ? 226 : 0); *y = TOP + 16 + LINE[i] * 106;
+    *w = half ? 214 : 440; *h = 94;
+}
+static int qu_can(const app *p, int i)
+{
+    int k = p->st[p->depth].sel;
+    return p->nup && (i == Q_TOP || i == Q_UP ? k > 0 : i == Q_DOWN ? k < p->nup - 1 : 1);
+}
+static int qu_hit(const app *p, int x, int y)
+{
+    for (int i = 0; i < Q_N; i++) {
+        double bx, by, bw, bh;
+        qu_btn(i, &bx, &by, &bw, &bh);
+        if (qu_can(p, i) && x >= bx && x < bx + bw && y >= by && y < by + bh) return i + 1;
+    }
+    return 0;
+}
+
+static void draw_queue(app *p, cairo_t *cr)
+{
+    static const char *const T[] = { "Play Now", "Move to Top", "Up", "Down", "Remove", "Clear All" };
+    if (!p->nup) {
+        g80_text_box(cr, G80_FONT_REGULAR, 38, 30, 140, TOP, W - 280, H - TOP, G80_ALIGN_CENTER, G80_COL_TEXT2,
+                     "The queue is empty.\nTouch + beside a song, or tilt the dial to the right on it:\nit plays after the current song.");
+        return;
+    }
+    draw_list(p, cr);
+    for (int i = 0; i < Q_N; i++) {
+        double x, y, w, h;
+        int can = qu_can(p, i), sure = i == Q_CLEAR && p->sure;
+        char t[40];
+        qu_btn(i, &x, &y, &w, &h);
+        snprintf(t, sizeof t, "%s", T[i]);
+        if (sure) snprintf(t, sizeof t, "Clear the queue?");
+        g80_round_rect(cr, x, y, w, h, 14);
+        g80_set_color(cr, p->press == i + 1 ? G80_COL_PRESSED : sure ? 0x8a4b00ffu : can ? 0x232a33ffu : 0x12161cffu);
+        cairo_fill(cr);
+        if (p->qu_zone && p->qu_sel == i) g80_focus_ring(cr, x, y, w, h, 14);
+        uint32_t c = can ? G80_COL_TEXT : 0x59636effu;
+        double tw = g80_text_width(cr, G80_FONT_BOLD, 36, t), arrow = i == Q_UP || i == Q_DOWN ? 42 : 0, tx = x + (w - tw - arrow) / 2;
+        if (arrow) {
+            double d = i == Q_UP ? -1 : 1, cy = y + h / 2;
+            g80_set_color(cr, c);
+            cairo_move_to(cr, tx, cy - d * 10); cairo_line_to(cr, tx + 28, cy - d * 10); cairo_line_to(cr, tx + 14, cy + d * 12);
+            cairo_close_path(cr);
+            cairo_fill(cr);
+        }
+        g80_text(cr, G80_FONT_BOLD, 36, tx + arrow, y + h / 2 + 13, c, t);
     }
 }
 
@@ -1045,19 +1216,20 @@ static void draw_search(app *p, cairo_t *cr)
 }
 
 /* ---------------------------------------------------------------- the side menu, as the factory's sound sources have it */
-enum { MI_SOUND, MI_MIN, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_CHECK, MI_STOP };
+enum { MI_SOUND, MI_MIN, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_CHECK, MI_STOP, MI_ADD };
 #define MN_W 600
 #define MN_ROW ((H - TOP) / 8)   /* all lines at once */
 
 static void menu_items(app *p)
 {
-    int n = 0, *it = p->menu_it;
+    int n = 0, *it = p->menu_it, first;
     it[n++] = MI_MIN;
     it[n++] = MI_SOUND;
-    if (top(p)->type == S_NOW) { if (cur_song(p) >= 0) it[n++] = MI_ALBUM; } else if (p->nq) it[n++] = MI_NOW;
+    if (!(top(p)->type == S_SEARCH && p->kb_zone) && songs_of(p, top(p), top(p)->sel, &first)) it[n++] = MI_ADD;       /* what is selected */
+    if (top(p)->type == S_NOW) { if (cur_song(p) >= 0) it[n++] = MI_ALBUM; } else if (p->ps.i >= 0) it[n++] = MI_NOW;
     if (p->nq) { it[n++] = MI_SHUFFLE; it[n++] = MI_REPEAT; }
     it[n++] = MI_RESUME;
-    it[n++] = MI_CHECK;
+    if (n + active(p) < 8) it[n++] = MI_CHECK;          /* no room: it is in Settings, too */
     if (active(p)) it[n++] = MI_STOP;
     p->menu_n = n;
     if (p->menu_sel >= n) p->menu_sel = n - 1;
@@ -1065,10 +1237,11 @@ static void menu_items(app *p)
 
 static void draw_menu(app *p, cairo_t *cr)
 {
-    static const char *const T[] = { "Sound Settings", "Minimize", "Now Playing", "Go to Album", "Shuffle", "Repeat", "Resume Playback", "Sound Check", "Stop Music" };
+    static const char *const T[] = { "Sound Settings", "Minimize", "Now Playing", "Go to Album", "Shuffle", "Repeat", "Resume Playback", "Sound Check", "Stop Music", "Add to Queue" };
     static const char *const REP[] = { "Off", "All", "One Song" };
     double x = W - MN_W;
     menu_items(p);
+    int first = 0, n = songs_of(p, top(p), top(p)->sel, &first);
     g80_set_color(cr, 0x000000a0u);
     cairo_rectangle(cr, 0, TOP, x, H - TOP);
     cairo_fill(cr);
@@ -1086,7 +1259,7 @@ static void draw_menu(app *p, cairo_t *cr)
         g80_set_color(cr, 0x2b3037ffu);
         cairo_rectangle(cr, x + 3, y + MN_ROW - 1, MN_W - 3, 1);
         cairo_fill(cr);
-        g80_text(cr, G80_FONT_BOLD, 36, x + 36, y + MN_ROW / 2 + 12, G80_COL_TEXT, T[it]);
+        g80_text(cr, G80_FONT_BOLD, 36, x + 36, y + MN_ROW / 2 + 12, G80_COL_TEXT, it == MI_ADD && n && all_queued(p, first, n) ? "Remove from Queue" : T[it]);
         if (it == MI_SHUFFLE || it == MI_RESUME) {
             int on = it == MI_SHUFFLE ? p->ps.shuffle : p->resume;
             y += MN_ROW / 2 - 45;
@@ -1105,7 +1278,7 @@ static void draw_menu(app *p, cairo_t *cr)
         } else if (it == MI_REPEAT) {
             const char *v = REP[p->ps.repeat < 0 || p->ps.repeat > 2 ? 0 : p->ps.repeat];
             g80_text(cr, G80_FONT_REGULAR, 32, rx - g80_text_width(cr, G80_FONT_REGULAR, 32, v), y + MN_ROW / 2 + 11, sel ? G80_COL_TEXT : G80_COL_TEXT2, v);
-        } else if (it != MI_STOP && it != MI_MIN) {
+        } else if (it != MI_STOP && it != MI_MIN && it != MI_ADD) {
             g80_set_color(cr, sel ? G80_COL_TEXT : 0x6d7884ffu);
             cairo_set_line_width(cr, 5);
             cairo_move_to(cr, rx - 14, y + MN_ROW / 2 - 14); cairo_line_to(cr, rx, y + MN_ROW / 2); cairo_line_to(cr, rx - 14, y + MN_ROW / 2 + 14);
@@ -1140,18 +1313,25 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
     case S_ARTIST: draw_list(p, cr); top_bar(p, cr, p->lib.artists[s->arg].name); break;
     case S_SONGS: draw_list(p, cr); top_bar(p, cr, "Songs"); break;
     case S_SETTINGS: draw_list(p, cr); top_bar(p, cr, "Settings"); break;
+    case S_QUEUE: draw_queue(p, cr); top_bar(p, cr, "Queue"); break;
     case S_TRACKS: {
         const sr_album *al = &p->lib.albums[s->arg];
         draw_list(p, cr);
-        draw_cover(p, cr, s->arg, 40, TOP + 30, 360, 0);
-        text_cut(cr, G80_FONT_BOLD, 36, 40, 512, 384, G80_COL_TEXT, al->artist);
+        draw_cover(p, cr, s->arg, 70, TOP + 18, 300, 0);
+        text_cut(cr, G80_FONT_BOLD, 36, 32, 434, 384, G80_COL_TEXT, al->artist);
         double t = 0;
         for (int i = 0; i < al->n; i++) t += p->lib.songs[al->first + i].secs;
-        char b[80];
+        char b[200];
         if (al->year) snprintf(b, sizeof b, "%d", al->year); else b[0] = 0;
         if (t > 0) snprintf(b + strlen(b), sizeof b - strlen(b), "%s%d min", b[0] ? ", " : "", (int)(t / 60 + .5));
-        g80_text(cr, G80_FONT_REGULAR, 30, 40, 556, G80_COL_TEXT2, b);
-        text_cut(cr, G80_FONT_REGULAR, 30, 40, 598, 384, G80_COL_TEXT2, al->genre);
+        if (al->genre && al->genre[0]) snprintf(b + strlen(b), sizeof b - strlen(b), "%s%.90s", b[0] ? ", " : "", al->genre);
+        text_cut(cr, G80_FONT_REGULAR, 30, 32, 476, 384, G80_COL_TEXT2, b);
+        int in = all_queued(p, al->first, al->n);
+        g80_round_rect(cr, 32, AL_Y, 384, AL_H, 14);
+        g80_set_color(cr, p->press == 1 ? G80_COL_PRESSED : 0x232a33ffu);
+        cairo_fill(cr);
+        add_glyph(cr, 78, AL_Y + AL_H / 2, in, 0);
+        g80_text(cr, G80_FONT_BOLD, 36, 120, AL_Y + AL_H / 2 + 13, G80_COL_TEXT, in ? "Album in Queue" : "Add Album");
         top_bar(p, cr, al->title);
         break;
     }
@@ -1166,10 +1346,11 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
 static void tell(app *p)
 {
     char t[200];
-    static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "check" };
+    static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "queue", "check" };
     int s = cur_song(p);
     if (p->menu && g80_headless(p->a)) { snprintf(t, sizeof t, "menu %d of %d", p->menu_sel, p->menu_n); g80_set_title(p->a, t); return; }
-    if (top(p)->type == S_CHECK) snprintf(t, sizeof t, "check %d %s", p->ck_step, ROUTE[p->ck_route]);
+    if (top(p)->type == S_QUEUE && g80_headless(p->a)) snprintf(t, sizeof t, p->qu_zone ? "queue %d button %d" : "queue %d", p->nup, p->qu_sel);
+    else if (top(p)->type == S_CHECK) snprintf(t, sizeof t, "check %d %s", p->ck_step, ROUTE[p->ck_route]);
     else if (top(p)->type != S_NOW && active(p) && s >= 0) snprintf(t, sizeof t, "%.150s", p->lib.songs[s].title);
     else if (top(p)->type == S_NOW) snprintf(t, sizeof t, "now %.150s", s >= 0 ? p->lib.songs[s].title : "-");
     else snprintf(t, sizeof t, "%s%s%s", N[top(p)->type], top(p)->type == S_SEARCH && p->sr_q[0] ? " " : "", top(p)->type == S_SEARCH ? p->sr_q : "");
@@ -1178,6 +1359,19 @@ static void tell(app *p)
 }
 
 static void stop_glide(app *p) { if (p->glide_t) g80_timer_cancel(p->a, p->glide_t); p->glide_t = 0; }
+
+/* the queue's screen: the selection stays on its song while the list moves */
+static void queue_sel(app *p)
+{
+    screen *s = top(p);
+    if (s->type != S_QUEUE) return;
+    for (int i = 0; i < p->nup; i++) if (p->up[i] == p->up_id) s->sel = i;
+    if (s->sel >= p->nup) s->sel = p->nup - 1;
+    if (s->sel < 0) s->sel = 0;
+    p->up_id = p->nup ? p->up[s->sel] : -1;
+    if (!p->nup) p->qu_zone = 0;
+    show_sel(p);
+}
 
 static void go(app *p, int type, int arg, int sel)
 {
@@ -1194,7 +1388,15 @@ static void leave(app *p)
 {
     stop_glide(p);
     if (top(p)->type == S_FLOW) flow_report(p);
-    if (p->depth) { p->depth--; if (!p->depth) main_menu(p); g80_redraw(p->a); }
+    p->qu_zone = 0;
+    if (p->depth) { p->depth--; if (!p->depth) main_menu(p); queue_sel(p); g80_redraw(p->a); }
+}
+static void go_queue(app *p)
+{
+    if (p->depth && p->st[p->depth - 1].type == S_QUEUE) { leave(p); return; }
+    p->up_id = -1; p->qu_zone = 0; p->qu_sel = Q_PLAY;
+    go(p, S_QUEUE, 0, 0);
+    queue_sel(p);
 }
 
 /* ---------------------------------------------------------------- playing */
@@ -1245,12 +1447,12 @@ static void play(app *p, const int *songs, int n, int i, int shuffle, double pos
     if (p->routes[fmt] == R_NONE) proven(p, fmt);
     if (p->routes[fmt] == R_NONE) {
         free(p->pend);
-        p->pend = c; p->npend = n; p->pend_i = i; p->pend_shuffle = shuffle; p->pend_pos = pos;
+        p->pend = c; p->npend = n; p->pend_i = i; p->pend_shuffle = shuffle; p->pend_pos = pos; p->pend_queue = 0;
         check_start(p, fmt, R_FLAG);
         return;
     }
     send_routes(p);
-    sr_send(p->link, "clear");
+    sr_send(p->link, "clear\t%d", ++p->gen);           /* the driver's queue stays: the player says so in a moment */
     for (int k = 0; k < n; k++) {
         const sr_song *s = &p->lib.songs[c[k]];
         sr_send(p->link, "add\t%s\t%s\t%s\t%s", s->path, s->title, p->lib.albums[s->album].artist, p->lib.albums[s->album].title);
@@ -1258,12 +1460,78 @@ static void play(app *p, const int *songs, int n, int i, int shuffle, double pos
     sr_send(p->link, "shuffle\t%d", shuffle);
     sr_send(p->link, "play\t%d\t%.1f", i, pos);
     free(p->q);
-    p->q = c; p->nq = n;
+    p->q = c; p->nq = p->own = n; p->nup = 0;
     p->ps.i = i; p->ps.pos = pos; p->ps.dur = 0; p->ps_at = g80_now_ms(p->a);
     strcpy(p->ps.state, "wait");
     p->last_note[0] = 0;
     main_menu(p);
     go_now(p);
+}
+
+/* Songs first ... into the queue; out of it when all of them are in it already. -> how many went in (out: negative) */
+static int queue_songs(app *p, int first, int n)
+{
+    int k = 0;
+    if (n <= 0) return 0;
+    if (!sr_up(p->link)) { bubble(p, "The player is not ready yet. Try again in a moment.", 3500); return 0; }
+    if (all_queued(p, first, n)) {
+        for (int i = 0; i < p->nup; i++) { int g = p->q[p->up[i]]; if (g >= first && g < first + n) { sr_send(p->link, "qdrop\t%d", p->up[i]); k--; } }
+        return k;
+    }
+    for (int i = first; i < first + n; i++) {
+        int fmt = sr_is_dts(p->lib.songs[i].path);
+        if (p->routes[fmt] == R_NONE) proven(p, fmt);
+        if (p->routes[fmt] != R_NONE) continue;
+        free(p->pend);                                          /* the format's sound check first, then they are queued */
+        p->pend = malloc(sizeof *p->pend);
+        if (p->pend) { p->pend[0] = first; p->npend = n; p->pend_queue = 1; check_start(p, fmt, R_FLAG); }
+        return 0;
+    }
+    send_routes(p);
+    for (int i = first; i < first + n; i++) {
+        const sr_song *s = &p->lib.songs[i];
+        if (queued(p, i) >= 0) continue;
+        if (p->nup + k >= QUEUE_MAX) { bubble(p, "The queue is full: 100 songs.", 3500); break; }
+        sr_send(p->link, "queue\t%s\t%s\t%s\t%s", s->path, s->title, p->lib.albums[s->album].artist, p->lib.albums[s->album].title);
+        k++;
+    }
+    return k;
+}
+
+static void queue_and_say(app *p, int first, int n)     /* where no + shows what happened */
+{
+    char t[80];
+    int k = queue_songs(p, first, n);
+    if (!k || p->say[0]) return;
+    snprintf(t, sizeof t, "%d song%s %s the queue.", abs(k), abs(k) == 1 ? "" : "s", k > 0 ? "added to" : "removed from");
+    bubble(p, t, 2500);
+}
+
+static void sure_end(g80_app *a, void *ud) { app *p = ud; p->sure_t = p->sure = 0; g80_redraw(a); }
+
+static void queue_press(app *p, int i)
+{
+    if (!qu_can(p, i)) return;
+    int id = p->up[top(p)->sel];
+    switch (i) {
+    case Q_PLAY: p->last_note[0] = 0; send_routes(p); sr_send(p->link, "qplay\t%d", id);
+        p->ps.i = id; p->ps.pos = 0; p->ps.dur = 0; p->ps_at = g80_now_ms(p->a);
+        strcpy(p->ps.state, "wait");
+        main_menu(p);
+        go_now(p);
+        break;
+    case Q_TOP: sr_send(p->link, "qmove\t%d\t%d", id, -QUEUE_MAX); break;
+    case Q_UP: sr_send(p->link, "qmove\t%d\t-1", id); break;
+    case Q_DOWN: sr_send(p->link, "qmove\t%d\t1", id); break;
+    case Q_DROP: sr_send(p->link, "qdrop\t%d", id); break;
+    case Q_CLEAR:
+        if (p->was_sure) { sr_send(p->link, "qclear"); break; }
+        p->sure = 1;                                            /* once more within 4 s */
+        if (p->sure_t) g80_timer_cancel(p->a, p->sure_t);
+        p->sure_t = g80_timer_add(p->a, 4000, 0, 0, sure_end, p);
+        break;
+    }
+    g80_redraw(p->a);
 }
 
 static void play_album(app *p, int al, int i, double pos)
@@ -1295,7 +1563,8 @@ static void check_press(app *p, int i)
         int *s = p->pend, n = p->npend;
         p->pend = NULL;
         p->depth--;
-        if (s && p->routes[p->ck_fmt]) play(p, s, n, p->pend_i, p->pend_shuffle, p->pend_pos);
+        if (s && p->pend_queue && p->routes[p->ck_fmt]) queue_and_say(p, s[0], n);
+        else if (s && p->routes[p->ck_fmt]) play(p, s, n, p->pend_i, p->pend_shuffle, p->pend_pos);
         free(s);
     }
     top(p)->sel = top(p)->type == S_CHECK ? 0 : top(p)->sel;
@@ -1311,6 +1580,7 @@ static void now_press(app *p, int b)
     case B_PLAY: send_routes(p); sr_send(p->link, "toggle"); break;
     case B_SHUFFLE: sr_send(p->link, "shuffle\t%d", !p->ps.shuffle); break;
     case B_REPEAT: sr_send(p->link, "repeat\t%d", (p->ps.repeat + 1) % 3); break;
+    case B_QUEUE: go_queue(p); break;
     }
 }
 
@@ -1488,6 +1758,7 @@ static void menu_press(app *p, int i)
         break;
     case MI_MIN: minimize(p); break;
     case MI_NOW: go_now(p); break;
+    case MI_ADD: { int first, n = songs_of(p, top(p), top(p)->sel, &first); queue_and_say(p, first, n); break; }
     case MI_ALBUM: if (s >= 0) go(p, S_TRACKS, p->lib.songs[s].album, p->lib.songs[s].no - 1); break;
     case MI_CHECK: if (top(p)->type != S_SETTINGS) go(p, S_SETTINGS, 0, 0); break;
     case MI_STOP: p->last_note[0] = 0; sr_send(p->link, "stop"); break;
@@ -1497,6 +1768,7 @@ static void menu_press(app *p, int i)
 static int menu_hit(const app *p, int x, int y)          /* app.press of what is there */
 {
     if (x >= W - MB_W && y < TOP && p->st[p->depth].type != S_CHECK) return P_MENU;
+    if (x >= W - MB_W - QB_W && y < TOP && queue_button(p)) return P_QUEUE;
     if (p->menu && x >= W - MN_W && y >= TOP && (y - TOP) / MN_ROW < p->menu_n) return P_ITEM + (y - TOP) / MN_ROW;
     return 0;
 }
@@ -1513,7 +1785,7 @@ static void open_sel(app *p)
         switch (p->main_items[s->sel]) {
         case M_SEARCH: search_open(p); break;
         case M_NOW:
-            if (p->nq) go_now(p);
+            if (p->ps.i >= 0) go_now(p);
             else {
                 int g = sr_lib_find(l, p->last_path, -1);
                 if (g >= 0) play_album(p, l->songs[g].album, g - l->albums[l->songs[g].album].first, p->last_pos);
@@ -1525,6 +1797,7 @@ static void open_sel(app *p)
         case M_SONGS: go(p, S_SONGS, 0, 0); break;
         case M_SHUFFLE: if (l->nsongs) play(p, l->song_az, l->nsongs, (int)(g80_now_ms(p->a) * 7919u % (unsigned)l->nsongs), 1, 0); break;
         case M_SETTINGS: go(p, S_SETTINGS, 0, 0); break;
+        case M_QUEUE: go_queue(p); break;
         }
         break;
     case S_SEARCH: {
@@ -1549,22 +1822,50 @@ static void open_sel(app *p)
     case S_SONGS: if (active(p) && cur_song(p) == l->song_az[s->sel]) go_now(p); else play(p, l->song_az, l->nsongs, s->sel, 0, 0); break;
     case S_NOW: now_press(p, s->sel); break;
     case S_SETTINGS: if (s->sel < 2) { free(p->pend); p->pend = NULL; check_start(p, s->sel, R_FLAG); } break;
+    case S_QUEUE: if (p->qu_zone) queue_press(p, p->qu_sel); else { p->qu_zone = 1; p->qu_sel = Q_PLAY; } break;
     case S_CHECK: check_press(p, s->sel); break;
     }
 }
 
 /* ---------------------------------------------------------------- the player's news */
-static void on_item(void *ud, int i, int n, const char *path)
+static void on_item(void *ud, int kind, int gen, int i, int n, const char *path)
 {
     app *p = ud;
-    if (i < 0) {
+    if (kind == SR_LIST) {
         free(p->q);
         p->q = calloc((size_t)n + 1, sizeof *p->q);
         p->nq = p->q ? n : 0;
         for (int k = 0; k < p->nq; k++) p->q[k] = -1;
+        p->gen = gen; p->own = i; p->nup = 0;
+        g80_redraw(p->a);
         main_menu(p);
         if (p->min == 2) { p->min = 0; if (!n && top(p)->type == S_NOW) leave(p); }     /* nothing to show there any more */
-    } else if (i < p->nq) p->q[i] = sr_lib_find(&p->lib, path, i && p->q[i - 1] >= 0 ? p->q[i - 1] + 1 : -1);
+    } else if (kind == SR_SONG) {
+        if (i >= 0 && i < p->nq) p->q[i] = sr_lib_find(&p->lib, path, i && p->q[i - 1] >= 0 ? p->q[i - 1] + 1 : -1);
+    } else if (gen != p->gen) return;                           /* about the list before "clear" */
+    else if (kind == SR_NEW) {
+        if (i < 0 || i > 1 << 20) return;
+        if (i >= p->nq) {
+            int *q = realloc(p->q, sizeof *q * (size_t)(i + 1));
+            if (!q) return;
+            for (p->q = q; p->nq <= i; p->nq++) q[p->nq] = -1;
+        }
+        if (p->q[i] < 0 || strcmp(p->lib.songs[p->q[i]].path, path)) p->q[i] = sr_lib_find(&p->lib, path, -1);
+    } else {
+        int had = p->nup, was[QUEUE_MAX];
+        memcpy(was, p->up, sizeof was);
+        p->nup = 0;
+        for (char *e; p->nup < QUEUE_MAX; path = e) {
+            long v = strtol(path, &e, 10);
+            if (e == path) break;
+            if (v >= 0 && v < p->nq) p->up[p->nup++] = (int)v;
+        }
+        if (had == p->nup && !memcmp(was, p->up, sizeof *was * (size_t)had)) return;
+        if (!had != !p->nup) main_menu(p);
+        queue_sel(p);
+        tell(p);
+        g80_redraw(p->a);
+    }
 }
 
 static void poll_link(g80_app *a, void *ud)
@@ -1575,6 +1876,8 @@ static void poll_link(g80_app *a, void *ud)
     int ch = sr_poll(p->link, g80_now_ms(a), &p->ps, on_item, p);
     if (!was && sr_up(p->link)) { send_routes(p); sr_send(p->link, "autoresume\t%d", p->resume); }
     flow_feed(p);
+    if ((old.i < 0) != (p->ps.i < 0)) main_menu(p);
+    if (s0 != cur_song(p)) tell(p);
     if (ch) {
         p->ps_at = g80_now_ms(a);
         if (strcmp(p->ps.note, p->last_note)) {
@@ -1621,6 +1924,13 @@ static void move(app *p, int n)
     if (s->sel >= c) s->sel = c - 1;
     if (s->sel < 0) s->sel = 0;
     if (s->type == S_FLOW) flow_go(p); else if (s->type != S_NOW && s->type != S_CHECK) show_sel(p);
+    if (s->type == S_QUEUE) p->up_id = p->nup ? p->up[s->sel] : -1;
+    g80_redraw(p->a);
+}
+
+static void queue_move(app *p, int n)           /* the dial on the queue's buttons: those that do nothing now are passed over */
+{
+    for (int d = n > 0 ? 1 : -1, i = p->qu_sel + d; n && i >= 0 && i < Q_N; i += d) if (qu_can(p, i)) { p->qu_sel = i; n -= d; }
     g80_redraw(p->a);
 }
 
@@ -1629,7 +1939,8 @@ static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
     app *p = ud;
     if (st != G80_PRESS) return;
     bubble_off(p);
-    int t = top(p)->type;
+    p->was_sure = p->sure; p->sure = 0;
+    int t = top(p)->type, zone = t == S_QUEUE && p->qu_zone, first;
     if (k == G80_KEY_MENU) { menu_open(p, !p->menu); tell(p); return; }
     if (p->menu) {
         int d = k == G80_KEY_JOG ? n : k == G80_KEY_UP ? -1 : k == G80_KEY_DOWN ? 1 : 0;
@@ -1643,21 +1954,24 @@ static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
     switch (k) {
     case G80_KEY_BACK:
         if (t == S_CHECK) check_stop(p);
+        if (zone) { p->qu_zone = 0; g80_redraw(a); break; }
         if (p->depth) leave(p); else { save(p); g80_back_unhandled(a); return; }
         break;
-    case G80_KEY_JOG: if (t == S_SEARCH && p->kb_zone) kb_move(p, n); else move(p, n); break;
-    case G80_KEY_UP: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, -1); else move(p, -1); break;
-    case G80_KEY_DOWN: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, 1); else move(p, 1); break;
+    case G80_KEY_JOG: if (t == S_SEARCH && p->kb_zone) kb_move(p, n); else if (zone) queue_move(p, n); else move(p, n); break;
+    case G80_KEY_UP: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, -1); else if (zone) queue_move(p, -1); else move(p, -1); break;
+    case G80_KEY_DOWN: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, 1); else if (zone) queue_move(p, 1); else move(p, 1); break;
     case G80_KEY_PUSH: open_sel(p); break;
     case G80_KEY_RIGHT:
         if (t == S_NOW) now_press(p, B_NEXT);
         else if (t == S_FLOW) move(p, 1);
         else if (t == S_SEARCH && p->kb_zone) kb_dir(p, 1, 0);
         else if (t == S_SEARCH) { p->kb_zone = 1; g80_redraw(a); }
-        else if (t != S_CHECK) open_sel(p);
+        else if (t == S_TRACKS || t == S_SONGS) { int c = songs_of(p, top(p), top(p)->sel, &first); queue_songs(p, first, c); }
+        else if (t != S_CHECK && !zone) open_sel(p);
         break;
     case G80_KEY_LEFT:
         if (t == S_NOW) now_press(p, B_PREV);
+        else if (zone) { p->qu_zone = 0; g80_redraw(a); }
         else if (t == S_FLOW) move(p, -1);
         else if (t == S_SEARCH && p->kb_zone) kb_dir(p, -1, 0);
         else if (t != S_CHECK && p->depth) leave(p);
@@ -1688,6 +2002,14 @@ static void glide(g80_app *a, void *ud)
     g80_redraw(a);
 }
 
+/* did the finger go down on buttons, not on the list? */
+static int beside(const app *p)
+{
+    int t = p->st[p->depth].type;
+    return t == S_NOW || t == S_CHECK || (t == S_SEARCH && p->down_x >= SR_LW) || (t == S_QUEUE && p->down_x >= QU_LW) ||
+        (t == S_TRACKS && p->down_x < 440 && p->down_y >= AL_Y);
+}
+
 static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
 {
     app *p = ud;
@@ -1698,17 +2020,19 @@ static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
         stop_glide(p);
         p->down = 1; p->drag = 0; p->down_y = p->last_y = y; p->down_x = x; p->down_scroll = s->scroll; p->down_flow = p->flow; p->vel = 0; p->last_t = t;
     }
-    if (p->menu || p->press >= P_MENU || (kind == G80_PTR_DOWN && menu_hit(p, x, y))) {
+    if (p->menu || p->press >= P_QUEUE || (kind == G80_PTR_DOWN && menu_hit(p, x, y))) {
         int was = p->press;
         p->press = kind == G80_PTR_UP ? 0 : menu_hit(p, x, y);
         if (was != p->press) g80_redraw(a);
-    } else if (s->type == S_NOW || s->type == S_CHECK || (s->type == S_SEARCH && p->down_x >= SR_LW)) {
+    } else if (beside(p)) {
         int was = p->press;
         p->press = 0;
         if (kind != G80_PTR_UP) {
             g80_button b[3];
             if (s->type == S_NOW) p->press = now_hit(x, y);
             else if (s->type == S_SEARCH) p->press = kb_hit(p, x, y);
+            else if (s->type == S_QUEUE) p->press = qu_hit(p, x, y);
+            else if (s->type == S_TRACKS) p->press = x < 440 && y >= AL_Y;
             else for (int i = 0, n = check_buttons(p, b); i < n; i++) if (g80_button_hit(&b[i], x, y)) p->press = i + 1;
         }
         if (was != p->press) g80_redraw(a);
@@ -1730,7 +2054,7 @@ static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
     if (kind == G80_PTR_UP) {
         p->down = 0;
         if (s->type == S_FLOW) flow_go(p);
-        else if (p->drag && !(s->type == S_SEARCH && p->down_x >= SR_LW) && fabs(p->vel) > .1 && t - p->last_t < 80)
+        else if (p->drag && !beside(p) && fabs(p->vel) > .1 && t - p->last_t < 80)
             p->glide_t = g80_timer_add(a, 30, 30, 0, glide, p);
     }
 }
@@ -1740,9 +2064,11 @@ static void on_tap(g80_app *a, int x, int y, void *ud)
     app *p = ud;
     screen *s = top(p);
     if (p->drag) return;
+    p->was_sure = p->sure; p->sure = 0;
     int m = menu_hit(p, x, y);
     if (m || p->menu) {
-        if (m == P_MENU) menu_open(p, !p->menu); else if (m) menu_press(p, m - P_ITEM); else menu_open(p, 0);
+        if (m == P_QUEUE) { p->menu = 0; if (s->type == S_QUEUE) leave(p); else go_queue(p); }
+        else if (m == P_MENU) menu_open(p, !p->menu); else if (m) menu_press(p, m - P_ITEM); else menu_open(p, 0);
         g80_redraw(a);
         tell(p);
         return;
@@ -1777,9 +2103,19 @@ static void on_tap(g80_app *a, int x, int y, void *ud)
             p->kb_sel = hit - 1;
             search_key_press(p, hit - 1);
         }
+    } else if (s->type == S_QUEUE && x >= QU_LW) {
+        int b = qu_hit(p, x, y);
+        p->qu_zone = 0;
+        if (b) queue_press(p, b - 1);
+    } else if (s->type == S_TRACKS && x < 440) {
+        if (y >= AL_Y) queue_songs(p, p->lib.albums[s->arg].first, p->lib.albums[s->arg].n);
     } else if (y >= TOP && x >= list_x(s) && x < list_x(s) + list_w(s)) {
         int i = (int)((y - TOP + s->scroll) / ROW);
-        if (i < count(p, s)) { if (s->type == S_SEARCH) p->kb_zone = 0; s->sel = i; open_sel(p); }
+        int first;
+        if (i >= count(p, s)) ;
+        else if (x >= list_x(s) + list_w(s) - add_w(p, s, i)) { s->sel = i; int c = songs_of(p, s, i, &first); queue_songs(p, first, c); }
+        else if (s->type == S_QUEUE) { s->sel = i; p->up_id = p->up[i]; p->qu_zone = 0; }       /* only selected: the buttons do the rest */
+        else { if (s->type == S_SEARCH) p->kb_zone = 0; s->sel = i; open_sel(p); }
     } else if (s->type == S_MAIN && x > 700 && cur_song(p) >= 0) go_now(p);
     g80_redraw(a);
     tell(p);
@@ -1791,7 +2127,7 @@ static void save(app *p)
 {
     char f[600], b[3600], q[2200] = "", m[900] = "";      /* g80j_quote appends */
     int s = cur_song(p);
-    if (s >= 0 && !p->ps.shuffle && p->nq == p->lib.albums[p->lib.songs[s].album].n) {
+    if (s >= 0 && !p->ps.shuffle && p->ps.i < p->own && p->own == p->lib.albums[p->lib.songs[s].album].n) {
         snprintf(p->last_path, sizeof p->last_path, "%s", p->lib.songs[s].path);
         p->last_pos = pos_now(p);
     }

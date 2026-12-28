@@ -36,9 +36,10 @@ def _crc(b):
     return zlib.crc32(b) & 0xFFFFFFFF
 
 
-def queue_bytes(queue, order, routes, shuffle, repeat):
+def queue_bytes(queue, order, routes, shuffle, repeat, own=None):
+    """own: so many entries are the album's, the others the driver queued. 0.6.0 and older read the file, too, without that."""
     rows = ['surround-resume 1', 'routes\t%s\t%s' % (routes.get('ac3') or '-', routes.get('dts') or '-'),
-            'mode\t%d\t%d' % (shuffle, repeat), 'order\t%s' % ' '.join(['%d' % i for i in order])]
+            'mode\t%d\t%d\t%d' % (shuffle, repeat, len(queue) if own is None else own), 'order\t%s' % ' '.join(['%d' % i for i in order])]
     return b'\n'.join([_b(r) for r in rows] + [b'q\t' + b'\t'.join([_b(x) for x in q]) for q in queue]) + b'\nend\n'
 
 
@@ -51,11 +52,12 @@ def parse_queue(data):
         routes, mode, order = [x.split(b'\t') for x in r[1:4]]
         q = [[_s(y) for y in x.split(b'\t')[1:]] for x in r[4:-2]]
         o = [int(x) for x in order[1].split()]
-        if sorted(o) != list(range(len(q))) or [x for x in q if len(x) != 4] or not q:
+        if sorted(o) != list(range(len(q))) or [x for x in q if len(x) != 4]:
             return None
         names = [_s(x) if x in (b'flag', b'raw', b'stereo') else None for x in routes[1:3]]
         return {'id': _crc(data), 'queue': q, 'order': o, 'routes': {'ac3': names[0], 'dts': names[1]},
-                'shuffle': int(mode[1]), 'repeat': int(mode[2]) % 3}
+                'shuffle': int(mode[1]), 'repeat': int(mode[2]) % 3,
+                'own': min(max(0, int(mode[3])), len(q)) if len(mode) > 3 else len(q)}
     except (ValueError, IndexError):
         return None
 
@@ -106,7 +108,7 @@ class Keep(object):
             self.n = places[0][0]
         for _n, qid, at, secs, state in places:
             for i, g in enumerate(got):
-                if g is not None and g['id'] == qid and 0 <= at < len(g['order']):
+                if g is not None and g['id'] == qid and -1 <= at < len(g['order']):
                     self.qid, self.cur = qid, i
                     g.update(at=at, secs=secs, state=state)
                     return g

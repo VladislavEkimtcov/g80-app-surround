@@ -2,6 +2,7 @@
 """Host tests of the player service: the bursts against ffmpeg's own S/PDIF muxer, the source rules with a fake car,
 and the whole process with a stand-in aplay whose recording is decoded again."""
 import os
+import random
 import shutil
 import socket
 import stat
@@ -327,6 +328,236 @@ class Car(unittest.TestCase):
         self.assertEqual((self.st()[1], self.st()[2]), ('pause', '2'))
         self.run_for(301)
         self.assertEqual((self.st()[1], self.snd.sent[-1]), ('stop', 'main 0'))
+
+    # -- the driver's queue. The album is 0 1 2; what is queued gets 3, 4, ...
+    def queue(self, *names):
+        for n in names:
+            p = os.path.join(self.d, n + '.ac3')
+            if not os.path.exists(p):
+                shutil.copy(self.files[0], p)
+            self.e.command('queue\t%s\t%s\tArtist\tAlbum' % (p, n))
+
+    def heard(self, most=20):
+        """The names of what plays from here on, to the end."""
+        out, last = [], None
+        for _i in range(200 * most):
+            if self.e.track is not None and self.e.track is not last:
+                last = self.e.track
+                out.append(self.e.queue[self.e.order[self.e.at]][1])
+            if self.st()[1] == 'stop' or len(out) == most:
+                break
+            if self.st()[1] == 'wait' or self.pull() is None:
+                self.run_for(0.3)
+        return out
+
+    def up(self):
+        g = [x.split('\t') for x in self.e.queue_news()]
+        self.assertEqual((g[-1][0], int(g[-1][1])), ('up', self.e.gen))
+        names = dict([(x[2], os.path.basename(x[3])[:-4]) for x in g[:-1]])
+        return [names[i] for i in g[-1][2].split()]
+
+    def test_queue_plays_next_then_the_album(self):
+        self.go()
+        self.queue('A', 'B')
+        self.assertEqual((self.up(), self.st()[2]), (['A', 'B'], '0'))
+        self.assertEqual(self.heard(), ['Song 0', 'A', 'B', 'Song 1', 'Song 2'])
+        self.assertEqual((self.st()[1], self.st()[2], self.up(), self.e.order), ('stop', '0', [], [0, 1, 2]))
+
+    def test_queue_managed(self):
+        self.go()
+        self.queue('A', 'B', 'C', 'D')
+        self.e.command('qmove\t5\t-1')
+        self.assertEqual(self.up(), ['A', 'C', 'B', 'D'])
+        self.e.command('qmove\t3\t1')
+        self.assertEqual(self.up(), ['C', 'A', 'B', 'D'])
+        self.e.command('qmove\t6\t-99')
+        self.e.command('qmove\t6\t-1')                           # it is the first already
+        self.assertEqual(self.up(), ['D', 'C', 'A', 'B'])
+        self.e.command('qdrop\t5')
+        self.assertEqual(self.up(), ['D', 'A', 'B'])
+        for c in ('qdrop\t5', 'qdrop\t1', 'qplay\t0', 'qmove\t99\t1', 'qmove\t3', 'qplay\tx'):      # not in the queue, or no sense
+            self.e.command(c)
+        self.assertEqual((self.up(), self.st()[2]), (['D', 'A', 'B'], '0'))
+        self.e.command('qplay\t4')                                # now; the others stay
+        self.assertEqual((self.st()[1], self.st()[2], self.up()), ('play', '4', ['D', 'A']))
+        self.e.command('qclear')
+        self.assertEqual((self.up(), self.heard()), ([], ['B', 'Song 1', 'Song 2']))
+
+    def test_queue_next_and_prev(self):
+        self.go()
+        self.queue('A', 'B')
+        self.e.command('next')
+        self.e.command('next')
+        self.assertEqual((self.st()[2], self.up()), ('4', []))
+        self.e.command('prev')                                   # back: the song is in the queue again
+        self.assertEqual((self.st()[2], self.up()), ('3', ['B']))
+        self.e.command('prev')
+        self.assertEqual((self.st()[2], self.up()), ('0', ['A', 'B']))
+        self.e.command('prev')                                   # from the first to the last: the queue comes along
+        self.assertEqual((self.st()[2], self.up()), ('2', ['A', 'B']))
+        for i in ('3', '4', '0'):
+            self.e.command('next')
+            self.assertEqual(self.st()[2], i)
+        self.e.command('next')
+        self.queue('C')
+        self.e.command('prev')
+        self.assertEqual((self.st()[2], self.up()), ('0', ['C']))
+        self.assertEqual(self.heard(), ['Song 0', 'C', 'Song 1', 'Song 2'])
+
+    def test_queue_stays_with_another_album(self):
+        self.go()
+        self.queue('A', 'B')
+        self.e.command('next')
+        self.e.command('clear\t7')
+        self.assertIsNone(self.e.snapshot())
+        for p in self.files[:2]:
+            self.e.command('add\t%s\tNew\tArtist\tAlbum' % p)
+        self.e.command('shuffle\t0')
+        self.e.command('play\t1')
+        self.assertEqual((self.e.gen, self.st()[2], self.up()), (7, '1', ['B']))
+        self.assertEqual(self.e.command('list')[0].split('\t')[2:], ['3', '7', '2'])
+        self.assertEqual(self.heard(), ['New', 'B'])
+
+    def test_queue_alone(self):
+        self.e.command('clear')
+        self.e.command('play\t0')                                # nothing there
+        self.queue('A', 'B', 'C')
+        self.assertEqual((self.st()[1], self.st()[2], self.up()), ('stop', '-1', ['A', 'B', 'C']))
+        k = sr_keep.parse_queue(self.e.snapshot()[0])
+        self.assertEqual((self.e.snapshot()[1], k['own'], len(k['queue'])), (-1, 0, 3))
+        self.e.command('toggle')
+        self.run_for(1)
+        self.assertEqual((self.st()[1], self.up()), ('play', ['B', 'C']))
+        self.assertEqual(self.heard(), ['A', 'B', 'C'])
+        self.assertEqual((self.st()[1], self.up(), self.e.order), ('stop', [], [2]))         # the last one is still shown
+
+    def test_queue_emptied_is_kept_empty(self):
+        self.e.command('clear')
+        self.e.command('play\t0')
+        self.queue('A')
+        self.assertIsNotNone(self.e.snapshot())
+        self.e.command('qdrop\t0')
+        k = sr_keep.parse_queue(self.e.snapshot()[0])
+        k.update(at=self.e.snapshot()[1], secs=0.0, state='stop')
+        self.e.restore(k, True)
+        self.assertEqual((self.up(), self.st()[1]), ([], 'stop'))
+
+    def test_queue_and_shuffle_repeat(self):
+        self.go(1)
+        self.queue('A', 'B')
+        self.e.command('shuffle\t1')
+        self.assertEqual((self.st()[2], self.up(), sorted(self.e.order)), ('1', ['A', 'B'], [0, 1, 2, 3, 4]))
+        self.e.command('next')
+        self.e.command('shuffle\t0')                             # after a queued song the album goes on where it was left
+        self.assertEqual((self.e.order, self.st()[2], self.up()), ([0, 1, 3, 4, 2], '3', ['B']))
+        self.e.command('shuffle\t1')
+        self.e.command('shuffle\t0')
+        self.assertEqual((self.e.order, self.st()[2]), ([0, 1, 3, 4, 2], '3'))
+        self.e.command('repeat\t1')
+        self.assertEqual(self.heard(7), ['A', 'B', 'Song 2', 'Song 0', 'Song 1', 'Song 2', 'Song 0'])
+
+    def test_shuffle_plays_all(self):
+        for _i in range(20):
+            self.e.command('shuffle\t1')
+            self.e.command('play\t2')
+            self.assertEqual((self.e.at, sorted(self.e.order), self.st()[2]), (0, [0, 1, 2], '2'))
+
+    def test_queue_any_order_of_presses(self):
+        """2000 random commands: no song of the album is lost or doubled, and what waits in the queue leaves it only by being played,
+        removed or cleared."""
+        rnd, n = random.Random(5), 0
+        self.go()
+        for _i in range(2000):
+            up, c = self.e._upcoming(), rnd.choice(['queue'] * 4 + ['next', 'next', 'prev', 'prev', 'qmove', 'qdrop', 'qplay', 'shuffle', 'repeat', 'end',
+                                                                     'new' if rnd.random() < 0.2 else 'next'])
+            i = rnd.choice(up) if up else 3
+            names = sorted([self.e.queue[k][1] for k in up])
+            if c == 'queue':
+                n += 1
+                self.e.command('queue\t%s\tq%d\tA\tB' % (self.files[0], n))
+                if len(up) < self.e.QUEUE_MAX:
+                    names = sorted(names + ['q%d' % n])
+            elif c == 'new':
+                self.e.command('clear')
+                for p in self.files:
+                    self.e.command('add\t%s\tS\tA\tB' % p)
+                self.e.command('play\t%d' % rnd.randrange(3))
+            elif c == 'end':
+                self.e._ended()
+            else:
+                self.e.command('%s\t%d%s' % (c, rnd.randrange(3) if c in ('shuffle', 'repeat') else i, c == 'qmove' and '\t%d' % rnd.randrange(-4, 5) or ''))
+            o, now = self.e.order, sorted([self.e.queue[k][1] for k in self.e._upcoming()])
+            self.assertEqual(([k for k in sorted(o) if k < self.e.own], len(set(o))), ([0, 1, 2], len(o)), c)
+            self.assertTrue(0 <= self.e.at < len(o), c)
+            gone = [x for x in names if x not in now]
+            if c in ('next', 'end', 'qdrop', 'qplay'):
+                self.assertTrue(len(gone) <= 1, (c, gone))
+            else:
+                self.assertEqual(gone, [], c)
+            k = sr_keep.parse_queue(self.e.snapshot()[0])
+            self.assertEqual([k['queue'][x][1] for x in k['order']], [self.e.queue[x][1] for x in o])
+
+    def test_queue_is_told(self):
+        """Over the socket: a UI hears of the queue when it comes, and once for each change."""
+        srv = sd.Server(self.e, os.path.join(self.d, 's'))
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(srv.path)
+            s.setblocking(False)
+
+            def talk(line):
+                s.sendall(line.encode() + b'\n')
+                got = b''
+                for _i in range(8):
+                    srv.step([], 0.01)
+                    srv.tell()
+                    try:
+                        got += s.recv(65536)
+                    except BlockingIOError:
+                        pass
+                return [x for x in got.decode().split('\n') if x[:2] in ('q\t', 'qn', 'up')]
+            self.assertEqual(talk('list'), ['q\t3\t3\t0\t3', 'up\t0\t'])
+            self.go()
+            self.assertEqual(talk('queue\t/x.ac3\tT\tA\tB'), ['qn\t0\t3\t/x.ac3', 'up\t0\t3'])
+            self.assertEqual(talk('repeat\t0'), [])
+            self.assertEqual(talk('queue\t/y.ac3\tT\tA\tB')[-1], 'up\t0\t3 4')
+            self.assertEqual(talk('qmove\t4\t-1')[-1], 'up\t0\t4 3')
+            self.assertEqual(talk('qclear'), ['up\t0\t'])
+        finally:
+            s.close()
+            srv.close()
+
+    def test_queue_has_an_end(self):
+        self.go()
+        self.queue(*['A'] * 130)
+        self.assertEqual((len(self.up()), len(self.e.queue)), (100, 103))
+
+    def test_queue_missing_and_unproven(self):
+        self.go()
+        self.queue('A', 'B')
+        os.unlink(os.path.join(self.d, 'A.ac3'))
+        self.assertEqual(self.heard(), ['Song 0', 'B', 'Song 1', 'Song 2'])
+        self.go()
+        self.e.command('routes\tdts=')
+        self.e.command('queue\t%s\tD\tArtist\tAlbum' % self.files[2])
+        self.assertEqual(self.heard(), ['Song 0'])
+        self.assertEqual(self.st()[8], 'check-needed')
+
+    def test_queue_after_the_start(self):
+        self.go()
+        self.queue('A', 'X', 'B', 'C')
+        self.e.command('qdrop\t4')
+        self.e.command('next')
+        b, at, _secs, state = self.e.snapshot()
+        k = sr_keep.parse_queue(b)
+        k.update(at=at, secs=0.0, state=state)
+        self.assertEqual(([q[1] for q in k['queue']], k['order'], k['own'], at), (['Song 0', 'Song 1', 'Song 2', 'A', 'B', 'C'], [0, 3, 4, 5, 1, 2], 3, 1))
+        self.e.command('clear')
+        self.e.restore(k, False)
+        self.assertEqual((self.st()[2], self.up()), ('3', ['B', 'C']))
+        old = b.replace(b'mode\t0\t0\t3\n', b'mode\t0\t0\n')       # as 0.6.0 wrote it
+        self.assertNotEqual(old, b)
+        self.assertEqual(sr_keep.parse_queue(old)['own'], 6)
 
     def test_missing_file_is_skipped(self):
         os.unlink(self.files[1])
@@ -708,7 +939,7 @@ class Shared(Car):
         self.tearDown()
         self.setUp()
         del e
-        k = dict(queue=[list(q) for q in self.e.queue], order=[0, 1, 2], routes={'ac3': 'flag', 'dts': 'flag'}, shuffle=0, repeat=0,
+        k = dict(queue=[list(q) for q in self.e.queue], order=[0, 1, 2], routes={'ac3': 'flag', 'dts': 'flag'}, shuffle=0, repeat=0, own=3,
                  at=0, secs=0.5, state=x[3])
         self.e.queue = []
         self.e.restore(k, True)

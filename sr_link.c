@@ -19,6 +19,8 @@ struct sr_link {
     char in[65536]; size_t nin;
     sr_status f;                /* the stand-in's state */
     char **q; int nq;
+    int own, gen, at, nord, ord[4096];      /* the order, and the driver's queue in it */
+    char **old; int nold;
     int told;
 };
 
@@ -29,7 +31,7 @@ sr_link *sr_link_new(const char *path, int fake)
     snprintf(l->path, sizeof l->path, "%s", path);
     l->fd = -1; l->fake = fake;
     strcpy(l->f.state, "stop"); strcpy(l->f.note, "-"); strcpy(l->f.route, "-");
-    l->f.i = -1;
+    l->f.i = l->at = -1;
     return l;
 }
 
@@ -39,9 +41,27 @@ static void drop(sr_link *l)
     l->fd = -1; l->nout = l->nin = 0;
 }
 
-static void fake_clear(sr_link *l) { for (int i = 0; i < l->nq; i++) free(l->q[i]); free(l->q); l->q = NULL; l->nq = 0; }
+static void fake_free(char ***q, int *n) { for (int i = 0; i < *n; i++) free((*q)[i]); free(*q); *q = NULL; *n = 0; }
+static void fake_clear(sr_link *l) { fake_free(&l->q, &l->nq); l->own = l->nord = 0; l->at = -1; }
+static int fake_up(const sr_link *l) { int j = l->at + 1; while (j < l->nord && l->ord[j] >= l->own) j++; return j - l->at - 1; }
+static int fake_add(sr_link *l, const char *a, size_t len)
+{
+    char **q = l->nord < 4096 ? realloc(l->q, sizeof *q * (size_t)(l->nq + 1)) : NULL;
+    if (!q) return -1;
+    l->q = q;
+    q[l->nq++] = strndup(a, len);
+    return l->nq - 1;
+}
+static void fake_put(sr_link *l, int at, int id) { memmove(l->ord + at + 1, l->ord + at, sizeof *l->ord * (size_t)(l->nord++ - at)); l->ord[at] = id; }
+static void fake_cut(sr_link *l, int at) { memmove(l->ord + at, l->ord + at + 1, sizeof *l->ord * (size_t)(--l->nord - at)); }
+static void fake_go(sr_link *l, int at)
+{
+    l->at = l->nord ? (at + l->nord) % l->nord : -1;
+    l->f.i = l->at >= 0 ? l->ord[l->at] : -1;
+    l->f.pos = 0; l->f.dur = 200;
+}
 
-void sr_link_free(sr_link *l) { if (!l) return; drop(l); fake_clear(l); free(l->out); free(l); }
+void sr_link_free(sr_link *l) { if (!l) return; drop(l); fake_clear(l); fake_free(&l->old, &l->nold); free(l->out); free(l); }
 int sr_up(const sr_link *l) { return l->fake || l->fd >= 0; }
 
 /* what surroundd would do, without sound: 200 s songs, a 7.9 s sound check */
@@ -52,15 +72,38 @@ static void fake_cmd(sr_link *l, char *s)
     if (a) *a++ = 0;
     const char *say = getenv("G80_SURROUND_SAY");           /* tests: the note after a song was seeked */
     snprintf(f->note, sizeof f->note, "%s", say && !strcmp(s, "seek") ? say : "-");
-    if (!strcmp(s, "clear")) { fake_clear(l); f->qver++; f->n = 0; f->i = -1; strcpy(f->state, "stop"); }
-    else if (!strcmp(s, "add") && a) {
-        char **q = realloc(l->q, sizeof *q * (size_t)(l->nq + 1));
-        if (q) { l->q = q; q[l->nq++] = strndup(a, strcspn(a, "\t")); f->n = l->nq; f->qver++; }
+    int up = fake_up(l), k = -1;
+    if (a && s[0] == 'q' && strcmp(s, "queue")) {            /* qmove, qdrop, qplay: where the song is in the order */
+        for (int j = l->at + 1; j <= l->at + up; j++) if (l->ord[j] == atoi(a)) k = j;
+        if (k < 0) return;
     }
-    else if (!strcmp(s, "play") && a) { char *b = strchr(a, '\t'); f->i = atoi(a); f->pos = b ? atof(b + 1) : 0; f->dur = 200; strcpy(f->state, "play"); }
+    if (!strcmp(s, "clear")) {
+        fake_free(&l->old, &l->nold);
+        l->old = calloc((size_t)up + 1, sizeof *l->old);         /* the driver's queue comes back with "play" */
+        for (int j = 0; l->old && j < up; j++) l->old[l->nold++] = strdup(l->q[l->ord[l->at + 1 + j]]);
+        fake_clear(l); f->qver++; f->n = 0; f->i = -1; strcpy(f->state, "stop");
+        if (a) l->gen = atoi(a);
+    }
+    else if (!strcmp(s, "add") && a) { int id = fake_add(l, a, strcspn(a, "\t")); if (id >= 0) { l->ord[l->nord++] = id; l->own = f->n = l->nq; f->qver++; } }
+    else if (!strcmp(s, "queue") && a) { int id = fake_add(l, a, strcspn(a, "\t")); if (id >= 0) fake_put(l, l->at + 1 + up, id); }
+    else if (!strcmp(s, "qclear")) { while (up--) fake_cut(l, l->at + 1); }
+    else if (!strcmp(s, "qdrop")) fake_cut(l, k);
+    else if (!strcmp(s, "qmove") || !strcmp(s, "qplay")) {
+        int id = l->ord[k], play = s[1] == 'p', to = play ? l->at + 1 : k + (strchr(a, '\t') ? atoi(strchr(a, '\t') + 1) : 0);
+        fake_cut(l, k);
+        fake_put(l, to <= l->at ? l->at + 1 : to > l->at + up ? l->at + up : to, id);
+        if (play) { fake_go(l, l->at + 1); strcpy(f->state, "play"); }
+    }
+    else if (!strcmp(s, "play") && a) {
+        char *b = strchr(a, '\t');
+        fake_go(l, atoi(a)); f->pos = b ? atof(b + 1) : 0; strcpy(f->state, "play");
+        for (int j = 0; j < l->nold; j++) { int id = fake_add(l, l->old[j], strlen(l->old[j])); if (id >= 0) fake_put(l, l->at + 1 + j, id); }
+        fake_free(&l->old, &l->nold);
+    }
+    else if (!strcmp(s, "toggle") && l->at < 0) { fake_go(l, 0); if (l->nord) strcpy(f->state, "play"); }
     else if (!strcmp(s, "toggle")) strcpy(f->state, strcmp(f->state, "play") ? "play" : "pause");
-    else if (!strcmp(s, "next")) { if (f->n) f->i = (f->i + 1) % f->n; f->pos = 0; }
-    else if (!strcmp(s, "prev")) { if (f->n && f->pos < 4) f->i = (f->i + f->n - 1) % f->n; f->pos = 0; }
+    else if (!strcmp(s, "next")) fake_go(l, l->at + 1);
+    else if (!strcmp(s, "prev")) { if (f->pos < 4) fake_go(l, l->at - 1); f->pos = 0; }
     else if (!strcmp(s, "seek") && a) f->pos = atof(a);
     else if (!strcmp(s, "stop")) strcpy(f->state, "stop");
     else if (!strcmp(s, "shuffle") && a) f->shuffle = atoi(a);
@@ -114,6 +157,18 @@ int sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud)
         if (run) l->f.pos += dt;
         if (run && l->f.pos >= l->f.dur) { if (l->f.state[0] == 'c') strcpy(l->f.state, "stop"); else fake_cmd(l, (char[]){"next"}); }
         int ch = run || !l->told;
+        if (!l->told && item) {
+            char b[4096 * 5];
+            size_t n = 0;
+            int up = fake_up(l);
+            b[0] = 0;
+            if (l->at >= 0 && l->ord[l->at] >= l->own) item(ud, SR_NEW, l->gen, l->ord[l->at], 0, l->q[l->ord[l->at]]);
+            for (int j = l->at + 1; j <= l->at + up; j++) {
+                item(ud, SR_NEW, l->gen, l->ord[j], 0, l->q[l->ord[j]]);
+                n += (size_t)snprintf(b + n, sizeof b - n, "%d ", l->ord[j]);
+            }
+            item(ud, SR_UP, l->gen, 0, 0, b);
+        }
         l->told = 1;
         *st = l->f;
         return ch;
@@ -141,11 +196,13 @@ int sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud)
         while ((e = memchr(p, '\n', (size_t)(l->in + l->nin - p)))) {
             *e = 0;
             if (!strncmp(p, "st\t", 3)) ch |= parse(st, p);
-            else if (!strncmp(p, "q\t", 2)) { char *t = strchr(p + 2, '\t'); item(ud, -1, t ? atoi(t + 1) : 0, NULL); }
+            else if (!strncmp(p, "q\t", 2)) { int v, n, g, own; if (sscanf(p + 2, "%d %d %d %d", &v, &n, &g, &own) == 4) item(ud, SR_LIST, g, own, n, NULL); }
             else if (!strncmp(p, "qi\t", 3)) {
                 char *t = strchr(p + 3, '\t');
-                if (t) { t[1 + strcspn(t + 1, "\t")] = 0; item(ud, atoi(p + 3), 0, t + 1); }
+                if (t) { t[1 + strcspn(t + 1, "\t")] = 0; item(ud, SR_SONG, 0, atoi(p + 3), 0, t + 1); }
             }
+            else if (!strncmp(p, "qn\t", 3)) { int g, i, k = 0; if (sscanf(p + 3, "%d %d%n", &g, &i, &k) == 2 && p[3 + k] == '\t') item(ud, SR_NEW, g, i, 0, p + 4 + k); }
+            else if (!strncmp(p, "up\t", 3)) { char *t = strchr(p + 3, '\t'); if (t) item(ud, SR_UP, atoi(p + 3), 0, 0, t + 1); }
             p = e + 1;
         }
         l->nin -= (size_t)(p - l->in);

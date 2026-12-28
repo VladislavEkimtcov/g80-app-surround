@@ -23,6 +23,10 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 - **SEEK**, on the wheel or the panel, is the next or previous song whatever is on the screen, also behind CarPlay or the car's own map (launcher 1.13.0
   or later; with an older one the button stays the car's). While the car's own source plays, SEEK is the car's.
 - **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
+- **Queue:** touch **+** beside a song (in an album, Songs or Search) or **Add Album** under a cover; with the dial, tilt right on a song, or MENU, "Add to
+  Queue" for whatever is selected. Queued songs play after the current one, then the album goes on. The tick takes a song out again. The button in the
+  title bar shows how many wait and opens the queue from any screen: pick a song, then Play Now, Move to Top, Up, Down or Remove. The queue stays when you
+  start another album, shuffle, or switch the car off; a song leaves it when it has played. Up to 100 songs.
 - **Search:** touch the keys, or turn the dial through them and push.
 
 ## Music
@@ -46,7 +50,7 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 The player asks the launcher before it takes the sound, waits while another app speaks, and lets go when the driver plays
 something in another app (`docs/SHARING_THE_CAR_DESIGN.md`). CarPlay asks, too, from 1.8.0 on; with an older one keep its
 "Enable audio relay" off, it uses the same output. `sr_keep.py` keeps the list and the place on the card
-(every 10 s, two records in turn, so a power cut loses nothing) and `sound_log.txt`: who had the sound when, and why it changed; `sr_car.py` opens the car's Sound screen and asks whether the car is on.
+(with your queue; every 10 s, two records in turn, so a power cut loses nothing) and `sound_log.txt`: who had the sound when, and why it changed; `sr_car.py` opens the car's Sound screen and asks whether the car is on.
 
 ## Build, test, release
 
