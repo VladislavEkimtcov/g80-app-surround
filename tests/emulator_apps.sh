@@ -4,7 +4,8 @@
 #   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
 #   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [cut]       pictures and logs: build/apps_e2e/
 # share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
-# seek (launcher 1.13.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front.
+# seek (launcher 1.18.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front: with the setting
+# "SEEK controls app music" off (the car's) and on (ours). It leaves the setting on.
 # queue (0.7.0): + with a finger and with the dial, the title bar's button, the Queue screen's buttons, play from it; the queue after the
 # screen was closed, after the service died, at the end of a song, and with "cut" after the power went.
 # The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
@@ -161,10 +162,13 @@ share() {
     "$emu" sd insert "$CARD" >/dev/null 2>&1
 }
 
+seek_set() {   # on | off: "SEEK controls app music" (launcher 1.18.0, off by default). The launcher starts again for it, and our service with it
+    local l0; l0=$(lines $LL); "$emu" push "$P/tests/keys_e2e_guest.py" /tmp/keys_e2e_guest.py >/dev/null
+    gx "python /tmp/keys_e2e_guest.py set $1" 150 | grep -q "PASS the setting is $1" && until_guest 40 "tail -n +$((l0 + 1)) $LL | grep -q 'service surround: start'" \
+        && ok "the setting is $1" || { bad "the setting: $(gx "tail -5 $LL")"; return 1; }
+    sleep 4; now_playing; plays 4 || key ccp_push 2; plays 20 || { bad "no music: $(gx "tail -5 $E")"; return 1; }; key hu_home 2; }
+
 seek() {
-    echo "== SEEK on the wheel"
-    plays 1 || { now_playing; plays 4 || key ccp_push 2; plays 20; } || { bad "no music: $(gx "tail -5 $E")"; return; }
-    key hu_home 2; shot 16_home
     local t; t=$(mktemp); cat > "$t" <<'P'
 # the number of the song that is on, from the service's own line
 import socket
@@ -176,7 +180,19 @@ while '\nst\t' not in '\n' + b[:b.rfind('\n') + 1]:
     b += s.recv(4096)
 print([x for x in b.split('\n') if x.startswith('st\t')][0].split('\t')[2])
 P
-    "$emu" push "$t" /tmp/song.py >/dev/null; rm -f "$t"; "$emu" push "$P/tests/keys_e2e_guest.py" /tmp/keys_e2e_guest.py >/dev/null
+    "$emu" push "$t" /tmp/song.py >/dev/null; rm -f "$t"
+    echo "== SEEK on the wheel, the setting off, as a new unit has it"
+    seek_set off && {
+        "$emu" exec 'SHOW="python /tmp/song.py" python /tmp/keys_e2e_guest.py press 64 65' 110 | tr -d '\r' | tee "$EV/seek_off.txt"      # waits 70 s for a helper
+        grep -q 'READY False' "$EV/seek_off.txt" && ok "no helper of the launcher runs" || bad "there is one"
+        set -- $(sed -n 's/.*SHOWN //p' "$EV/seek_off.txt")
+        [ $# = 3 ] && [ "$1 $1" = "$2 $3" ] && ok "Surround stays on its song ($1)" || bad "the songs: $*"
+        [ "$(grep 'CAR \[' "$EV/seek_off.txt" | grep -o 'KEY P\[F[0-9]\]' | wc -l | tr -dc 0-9)" = 2 ] && ok "both presses reach the car" || bad "the car did not get them"
+        qs_push; sleep 3; if gx "$SRC" | grep -q ' 61 '; then qs | grep -q '^play' && ok "the music plays on" || bad "silent: $(qs)"
+        else qs | grep -qE '^(stop|pause)' && ok "the car changed its source, and Surround let go: $(gx "$SRC" | tail -c 24)" || bad "Surround plays without the source: $(qs)"; fi; }
+
+    echo "== SEEK on the wheel, the setting on"
+    seek_set on || return; shot 16_home
     # an album of the card has four songs and goes round; previous within 4 s of a song's start is the one before
     "$emu" exec 'SHOW="python /tmp/song.py" python /tmp/keys_e2e_guest.py press 64 64 65 65' 110 | tr -d '\r' | tee "$EV/seek.txt"
     set -- $(sed -n 's/.*SHOWN //p' "$EV/seek.txt")
