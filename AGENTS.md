@@ -20,7 +20,7 @@ switch the car's source, so they must do it the same way.
 Contracts: specs live in `g80-platform/specs` (30 launcher, `audio ...` lines; 90 packages); change them there first.
 
 Tests before commit: `./test.sh && ./package.sh`; look at `build/host/surround/screens/run/*.png` after a visible change. After a change to the service:
-`tests/emulator_voice.sh` and `tests/emulator_apps.sh` (one emulator at a time, their heads say what they need). The head unit has Python 2.6;
+`tests/emulator_voice.sh`, `tests/emulator_cluster.sh` and `tests/emulator_apps.sh` (one emulator at a time, their heads say what they need). The head unit has Python 2.6;
 `build.sh` checks for it.
 
 Versions: `VERSION` (semver) for every release; `app.json` `"version"` goes up with it.
