@@ -61,7 +61,7 @@ def main():
     v = Service()
     if not check(v.s is not None and len(service()) == 1, 'the launcher\'s service answers', service()):
         return
-    v.send('clear', *['add\t%s\tA song with a very long title number %d\tSomebody\tB' % (x, i + 1) for i, x in enumerate(songs)])
+    v.send('qclear', 'clear', *['add\t%s\tA song with a very long title number %d\tSomebody\tB' % (x, i + 1) for i, x in enumerate(songs)])
     v.send('routes\tac3=stereo\tdts=stereo', 'play\t0\t20')
     check(until(v.state('play'), 10), 'plays', v.st)
     check(until(lambda: len(bus.ours()) > 4, 15), 'the cluster hears the Jukebox input, and its time runs', bus.ours()[:5])

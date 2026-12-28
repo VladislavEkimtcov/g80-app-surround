@@ -2,9 +2,11 @@
 # Emulator E2E, the owner's way: the real launcher, the real UISM and AppSettings. Surround from its tile, Cover Flow's speed, the side menu's Sound
 # Settings and BACK, then the power goes while music plays: after the boot the song goes on by itself.
 #   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
-#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [cut]       pictures and logs: build/apps_e2e/
+#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [cut]       pictures and logs: build/apps_e2e/
 # share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
 # seek (launcher 1.13.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front.
+# queue (0.7.0): + with a finger and with the dial, the title bar's button, the Queue screen's buttons, play from it; the queue after the
+# screen was closed, after the service died, at the end of a song, and with "cut" after the power went.
 # The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); P="${G80_PLATFORM:-$D/../g80-platform}"; export G80_INSTANCE=${G80_INSTANCE:-1}
@@ -31,7 +33,9 @@ open_tile() {   # id, what the launcher's log says then. From the grid; a lost s
         until_guest 8 "tail -n +$((s1 + 1)) $LL | grep -q '$2'" && return 0; key ccp_back 1; apps
     done; return 1; }
 
+SL=/usr_data/g80/log/shell.log
 menu() {
+    local l1
     echo "== the card: Surround with ten albums"
     local t; t=$(mktemp -d); mkdir -p "$t/S" "$t/D"
     for i in 0 1 2 3 4 5 6 7 8 9; do mkdir "$t/S/Band $i - Record $i"; for k in 1 2 3 4; do for _ in $(seq 12); do cat "$D/data/check.ac3"; done > "$t/S/Band $i - Record $i/0$k Song $i.$k.ac3"; done
@@ -69,7 +73,8 @@ menu() {
     shot 5_now
     echo "== the side menu"
     key ccp_menu 1.5; shot 6_menu
-    s0=$(lines $L); jog 1; key ccp_push 4; shot 7_sound
+    s0=$(lines $L); jog 1; l1=$(lines $SL); key ccp_push 1            # its first start takes 5 s and more; a BACK before it shows is lost
+    until_guest 40 "tail -n +$((l1 + 1)) $SL | grep -q 'BG request'"; sleep 3; shot 7_sound
     gx "tail -n +$((s0 + 1)) $L | grep -a -iE 'AppSettings|SETTINGS_SOUND|SOFT_SETTINGS|cmd *: *221' | head -12" | tee "$EV/sound.txt"
     [ -s "$EV/sound.txt" ] && ok "the car's settings answer (picture 7)" || bad "nothing in the log: $(gx "grep 'surround' $LL | tail -5")"
     s0=$(lines /usr_data/g80/log/shell.log); key ccp_back 1; until_guest 40 "tail -n +$((s0 + 1)) /usr_data/g80/log/shell.log | grep -q 'FG response'"; shot 8_back
@@ -181,19 +186,89 @@ P
     gx "$SRC" | grep -q ' 61 ' && ok "the music plays on" || bad "the source changed: $(gx "$SRC")"
 }
 
+qs_push() {   # /tmp/qs.py [COMMAND ...]: tells the service, then prints "STATE | the song | the queue", as the service says it to the screen
+    local t; t=$(mktemp); cat > "$t" <<'P'
+import socket
+import sys
+import time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect('/tmp/g80surround.sock')
+for c in sys.argv[1:]:
+    s.sendall(c.replace('_', '\t') + '\n')
+    time.sleep(0.5)
+s.sendall('list\n')
+b, st, up, q = '', None, None, {}
+end = time.time() + 5
+while (st is None or up is None or len(q) != int(st[10])) and time.time() < end:
+    b += s.recv(65536)
+    r = b.split('\n')
+    b = r.pop()
+    for x in [x.split('\t') for x in r]:
+        if x[0] == 'qi':
+            q[x[1]] = x[3]
+        elif x[0] == 'up':
+            up = x[2].split()
+        elif x[0] == 'st':
+            st = x
+print('%s | %s | %s' % (st[1], q.get(st[2], '-'), ', '.join([q[i] for i in up])))
+P
+    "$emu" push "$t" /tmp/qs.py >/dev/null; rm -f "$t"; }
+qs() { gx "python /tmp/qs.py $*" 15; }
+queue_is() {   # what, the expected line [, limit s]
+    until_guest "${3:-6}" "python /tmp/qs.py | grep -qx '$2'" && ok "$1: $2" || bad "$1: $(qs), not $2"; }
+row() { tap "${2:-300}" $((213 + 96 * $1)); sleep "${3:-1.5}"; }       # line $1 of a list, from the top
+
+close_surround() {   # BACK until its screen is closed; at once when it is not open
+    local i; for i in 1 2 3 4 5 6 7 8 9; do gx "grep -E 'open surround|closed surround' $LL | tail -1" | grep -q closed && return 0; key ccp_back 1; done; return 1; }
+
+queue() {
+    echo "== the queue"
+    plays 1 || { now_playing; plays 4 || key ccp_push 2; plays 20; } || { bad "no music: $(gx "tail -5 $E")"; return; }
+    apps; close_surround; qs_push; qs qclear >/dev/null; now_playing || { bad "Surround does not open: $(gx "tail -5 $LL")"; return; }
+    key ccp_back 1.5; row 3; row 0; shot 17_album; row 0 800 3               # Search, Now Playing, Cover Flow, Albums; the first; its first song
+    queue_is "an album plays, nothing is queued" 'play | Song 0.1 | '
+    key ccp_back 1.5; tap 1225 405; sleep 1; tap 1225 501; queue_is "+ beside two songs" 'play | Song 0.1 | Song 0.3, Song 0.4'
+    sleep 1; shot 18_added                                                  # two ticks, and 2 in the title bar
+    jog -9; jog 1; key ccp_right 1; queue_is "the dial tilted to the right on a song" 'play | Song 0.1 | Song 0.3, Song 0.4, Song 0.2'
+    shot 19_added_by_dial                                                   # 3 in the title bar
+    tap 1110 129; sleep 1.5; shot 20_queue
+    row 1; tap 1040 334; queue_is "the title bar opens the queue; Move to Top" 'play | Song 0.1 | Song 0.4, Song 0.3, Song 0.2'
+    sleep 1; tap 1153 440; queue_is "Down" 'play | Song 0.1 | Song 0.3, Song 0.4, Song 0.2'
+    sleep 1; tap 930 440; queue_is "Up" 'play | Song 0.1 | Song 0.4, Song 0.3, Song 0.2'
+    row 2; tap 1040 546; queue_is "Remove" 'play | Song 0.1 | Song 0.4, Song 0.3'
+    sleep 1; shot 21_queue_two; row 0; tap 1040 228; queue_is "Play Now" 'play | Song 0.4 | Song 0.3' 10
+    gx "$SRC" | grep -q ' 61 ' && ok "the source is still ours" || bad "the source changed: $(gx "$SRC")"; sleep 1; shot 22_now_from_queue
+
+    echo "== the queue stays: the screen closed, another album, the service dead"
+    local l0; close_surround && ok "BACK closes the screen" || bad "it stays: $(gx "tail -4 $LL")"
+    queue_is "the player keeps it" 'play | Song 0.4 | Song 0.3'
+    apps; open_tile surround 'ready surround after' && ok "Surround opens again" || bad "it did not open: $(gx "tail -5 $LL")"; sleep 2; jog -9
+    shot 23_main_again                                                      # Search, Now Playing, Queue ...; 1 in the title bar
+    row 2; shot 24_queue_again; row 0; key ccp_push 1; jog 1; key ccp_push 1; queue_is "the new screen has it: Remove with the dial" 'play | Song 0.4 | '
+    key ccp_back 1.5; row 3; row 1; tap 1225 213; sleep 1; tap 1225 309; queue_is "two songs of the second album" 'play | Song 0.4 | Song 1.1, Song 1.2'
+    row 3 800 3; queue_is "its fourth song plays, the queue stays" 'play | Song 1.4 | Song 1.1, Song 1.2'
+    qs seek_80 >/dev/null; queue_is "the song ends: the queue's first" 'play | Song 1.1 | Song 1.2' 40; sleep 3
+    l0=$(lines $LL); gx 'kill -9 $(pgrep -f surroundd.py | head -1)'
+    until_guest 20 "tail -n +$((l0 + 1)) $LL | grep -q 'service surround: start'" && ok "the service was killed and is there again" || bad "no service: $(gx "tail -5 $LL")"
+    until_guest 10 "python /tmp/qs.py | grep -q ' | Song 1.1 | Song 1.2\$'" && ok "with the queue, from the card" || bad "not the queue: $(qs)"
+    plays 8 || key ccp_push 2; plays 1 || qs resume >/dev/null; plays 20 && ok "and plays" || bad "no music: $(gx "tail -5 $E")"; shot 25_after_kill
+}
+
 cut_power() {
     echo "== the power goes while music plays"
     sleep 12; gx "strings $DOC/resume.place" | cut -c1-60 | tee "$EV/place.txt"
-    local b b1 t0; b=$(gx 'cat /proc/sys/kernel/random/boot_id'); echo system_reset | nc -w 1 127.0.0.1 4556 >/dev/null; t0=$SECONDS
+    local b b1 t0 q; qs_push; q=$(qs); b=$(gx 'cat /proc/sys/kernel/random/boot_id'); echo system_reset | nc -w 1 127.0.0.1 4556 >/dev/null; t0=$SECONDS
     while [ $((SECONDS - t0)) -lt 240 ]; do sleep 3; b1=$(gx 'cat /proc/sys/kernel/random/boot_id' 8 | grep -E '^[0-9a-f-]{36}$'); [ -n "$b1" ] && [ "$b1" != "$b" ] && break; done
     [ -n "$b1" ] && [ "$b1" != "$b" ] && ok "a new boot after $((SECONDS - t0)) s" || { bad "no new boot"; return; }
     until_guest 200 "grep -a -q 'going on by itself: over' $E" && ok "the service goes on" || bad "nothing from the service: $(gx "cat $E")"
     until_guest 60 "$SRC | grep -q ' 61 '" && ok "the music goes on by itself, $((SECONDS - t0)) s after the cut" || bad "no music: $(gx "$SRC")"
+    qs_push; b1=$(qs); [ -n "$q" ] && [ "$b1" = "$q" ] && ok "the same song and queue: $q" || bad "it was '$q', now '$b1'"
     gx "cat $E; $SRC; cut -d' ' -f1 /proc/uptime" | tee "$EV/resume.txt"
     apps; sleep 2; shot 9_after_boot
 }
 "$emu" status | grep -q '^running' || { echo "the unit does not run" >&2; exit 2; }
 if ! curl -s -o /dev/null "$W/api/status"; then "$emu" web --port 8080 > "$EV/web.txt" 2>&1 & w=$!; trap 'pkill -P $w; kill $w' EXIT; sleep 3; fi
 [ $# -gt 0 ] || set -- menu share
-for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; cut) cut_power ;; esac; done
+for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; cut) cut_power ;; esac; done
 echo "RESULT $BAD failed"; [ $BAD = 0 ]
