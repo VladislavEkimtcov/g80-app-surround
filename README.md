@@ -48,7 +48,7 @@ something in another app (`docs/SHARING_THE_CAR_DESIGN.md`). CarPlay asks, too, 
 
 ## Build, test, release
 
-Clone it beside `g80-platform` and `g80-safety`; macOS with `brew install llvm lld ffmpeg`. `./test.sh` tests on the Mac, `./package.sh` builds
+Clone it beside `g80-platform`; macOS with `brew install llvm lld ffmpeg`. `./test.sh` tests on the Mac, `./package.sh` builds
 `dist/surround-<VERSION>.g80pkg`, `tests/emulator_*.sh` run in the platform's emulator with your own firmware dump. A tag `v<VERSION>` makes the
 release; then `tools/g80source.py add <asset URL>` in `g80-source`.
 

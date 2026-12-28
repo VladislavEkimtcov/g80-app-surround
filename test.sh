@@ -27,8 +27,6 @@ run() {   # run NAME < script
 echo "== browse, sound check, play"
 run a <<'S'
 parked 0
-shot 00_safety
-parked 1
 wait 300
 shot 01_main
 key down press

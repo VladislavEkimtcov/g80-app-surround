@@ -22,7 +22,6 @@
 #include <unistd.h>
 
 #include "bs_jpeg.h"
-#include "g80_safety.h"
 #include "g80app.h"
 #include "sr_flow.h"
 #include "sr_lib.h"
@@ -55,7 +54,6 @@ typedef struct { cairo_surface_t *big, *small; int big_no, small_no; unsigned us
 
 typedef struct {
     g80_app *a;
-    g80_safety safety;
     sr_lib lib;
     art *art;
     bs_img_cache *dec;
@@ -1161,7 +1159,6 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
     }
     if (p->menu) draw_menu(p, cr);
     if (p->say[0]) g80_toast_paint(cr, 1280, SAY_BOTTOM + 32, p->say, 1);
-    g80_safety_draw(&p->safety, cr);
 }
 
 /* ---------------------------------------------------------------- going about */
@@ -1629,7 +1626,6 @@ static void move(app *p, int n)
 static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
 {
     app *p = ud;
-    if (g80_safety_on_key(&p->safety, k, st, n)) return;
     if (st != G80_PRESS) return;
     bubble_off(p);
     int t = top(p)->type;
@@ -1696,7 +1692,6 @@ static void glide(g80_app *a, void *ud)
 static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
 {
     app *p = ud;
-    if (g80_safety_on_pointer(&p->safety, kind, x, y)) return;
     screen *s = top(p);
     uint64_t t = g80_now_ms(a);
     if (kind == G80_PTR_DOWN) {
@@ -1744,7 +1739,6 @@ static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
 static void on_tap(g80_app *a, int x, int y, void *ud)
 {
     app *p = ud;
-    if (g80_safety_on_tap(&p->safety, x, y)) return;
     screen *s = top(p);
     if (p->drag) return;
     int m = menu_hit(p, x, y);
@@ -1792,7 +1786,6 @@ static void on_tap(g80_app *a, int x, int y, void *ud)
     tell(p);
 }
 
-static void on_parked(g80_app *a, int parked, void *ud) { (void)a; g80_safety_on_parked(&((app *)ud)->safety, parked); }
 
 /* ---------------------------------------------------------------- what is kept */
 static void save(app *p)
@@ -1841,8 +1834,6 @@ int main(int argc, char **argv)
     if (!a) return 1;
     p->a = a;
     p->want_big = p->want_small = -1;
-    g80_safety_style ss = g80_safety_style_dark();
-    g80_safety_init(&p->safety, a, "surround", &ss);
     /* the card this app is on, then the other places a medium can be */
     static char root[40][400];
     const char *roots[40];
@@ -1882,7 +1873,7 @@ int main(int argc, char **argv)
     g80_callbacks cb;
     memset(&cb, 0, sizeof cb);
     cb.on_draw = draw; cb.on_key = on_key; cb.on_pointer = on_pointer; cb.on_tap = on_tap;
-    cb.on_quit = on_quit; cb.on_bg = on_bg; cb.on_fg = on_fg; cb.on_parked = on_parked;
+    cb.on_quit = on_quit; cb.on_bg = on_bg; cb.on_fg = on_fg;
     int rc = g80_run(a, &cb, p);
     for (int i = 0; i < p->lib.nalbums; i++) {
         if (p->art[i].big) cairo_surface_destroy(p->art[i].big);

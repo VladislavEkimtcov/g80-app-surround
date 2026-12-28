@@ -58,7 +58,7 @@ menu() {
     apps && ok "Apps in front" || bad "Apps does not come"; shot 1_grid
     gx "grep -a ' popup [0-9]' $LL | tail -1" | grep -q 'popup 26 shown' && key ccp_push 2
     open_tile surround 'ready surround after' && ok "Surround opens" || bad "it did not open: $(gx "tail -5 $LL")"
-    sleep 3; shot 2_main; key ccp_push 1.5                           # "I'm a passenger"
+    sleep 3; shot 2_main
     jog 1; key ccp_push 3; shot 3_flow                               # Search, Cover Flow, Albums ...
     jog 4 2; jog -3 2; jog 6 2; jog -7 2; jog 1 2; shot 4_flow; key ccp_back 1
     gx "grep -h 'cover flow:' $DOC/app-surround.log | tail -1" | tee "$EV/flow.txt"; grep -q 'cover flow' "$EV/flow.txt" && ok "Cover Flow measured" || bad "no Cover Flow report"
@@ -79,7 +79,7 @@ menu() {
     until_guest 6 "tail -n +$((s0 + 1)) $LL | grep -q 'closed surround'" && ok "the screen closes" || bad "it stays: $(gx "tail -4 $LL")"
     sleep 4; shot 8c_grid; gx "$SRC" | grep -q ' 61 ' && gx 'pgrep aplay' | grep -q . && ok "the music plays on" || bad "no music: $(gx "$SRC; tail -4 $LL")"
     open_tile surround 'ready surround after' && ok "its tile opens it" || bad "it did not open: $(gx "tail -5 $LL")"
-    sleep 2; key ccp_push 1.5; shot 8d_where_it_was        # must show Now Playing
+    sleep 2; shot 8d_where_it_was        # must show Now Playing
     gx "$SRC" | grep -q ' 61 ' && ok "still playing" || bad "the source changed: $(gx "$SRC")"
 }
 
@@ -94,7 +94,7 @@ cp_pid() { gx "grep 'open carplay' $LL | tail -1" | sed -n 's/.* pid \([0-9]*\).
 plays() { until_guest "${1:-10}" "$SRC | grep -q ' 61 '"; }
 now_playing() {   # opens Surround on Now Playing
     apps; open_tile surround 'ready surround after' || return 1
-    sleep 2; key ccp_push 1.5; jog -9 1.5; jog 1; key ccp_push 2; }        # "I'm a passenger"; Search, Now Playing
+    sleep 2; jog -9 1.5; jog 1; key ccp_push 2; }        # Search, Now Playing
 
 share() {
     local l0 e0 pid
