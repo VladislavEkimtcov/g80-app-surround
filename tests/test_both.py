@@ -39,6 +39,8 @@ class Both(unittest.TestCase):
                         G80_SURROUND_CARLOG=d + '/car.log', G80_APP_DIR=D, G80_SURROUND_ROOT=d + '/lib', G80_HEADLESS=d + '/ui', G80_PARKED='1')
         for k in ('G80_SCRIPT', 'G80_SURROUND_FAKE'):
             self.env.pop(k, None)
+        os.makedirs(d + '/log', exist_ok=True)
+        self.err = open(d + '/log/service.err', 'ab')
         self.service()
         self.line, theirs = socket.socketpair()
         # the launcher's line is descriptor 3
@@ -50,7 +52,7 @@ class Both(unittest.TestCase):
         time.sleep(1)                                            # on, and it has found the service
 
     def service(self):
-        self.p = subprocess.Popen([os.environ.get('G80_TEST_PY') or sys.executable, D + '/surroundd.py'], env=self.env, stderr=subprocess.DEVNULL)
+        self.p = subprocess.Popen([os.environ.get('G80_TEST_PY') or sys.executable, D + '/surroundd.py'], env=self.env, stderr=self.err)
 
     def tearDown(self):
         self.line.close()
@@ -59,6 +61,7 @@ class Both(unittest.TestCase):
                 p.terminate()
             p.wait(10)
         self.ui.stderr.close()
+        self.err.close()
         shutil.rmtree(self.d)
 
     def expect(self, want, secs=10):
@@ -71,7 +74,19 @@ class Both(unittest.TestCase):
             self.assertNotEqual(d, b'', 'the screen has ended')
             t = [x[6:] for x in d.decode().split('\n') if x.startswith('title ')]
             self.title = t[-1] if t else self.title
+        if self.title != want:
+            self.tell()
         self.assertEqual(self.title, want)
+
+    def tell(self):
+        """What the service says about itself: a failure on a build machine leaves nothing else behind."""
+        for n in sorted(os.listdir(self.d + '/log') if os.path.isdir(self.d + '/log') else []) + ['../snd.log']:
+            try:
+                with open(self.d + '/log/' + n, errors='replace') as f:
+                    print('-- %s\n%s' % (n, f.read()[-4000:]))
+            except (IOError, OSError) as e:
+                print('-- %s: %s' % (n, e))
+        print('-- service %s, screen %s' % (self.p.poll(), self.ui.poll()), flush=True)
 
     def key(self, *keys):
         for k in keys:
