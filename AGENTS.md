@@ -25,6 +25,8 @@ Tests before commit: `./test.sh && ./package.sh`; look at `build/host/surround/s
 
 Versions: `VERSION` (semver) for every release; `app.json` `"version"` goes up with it.
 
+Adding albums to an SD card: after adding album folders (or changing any `cover.jpg`) under `CARD/Surround/`, always run `python3 tools/flow_card.py CARD` to prebuild `flow.bin` Cover Flow artwork (it leaves up-to-date albums alone).
+
 **The owner's agents push straight to `main`.** An agent working for the owner, [VladislavEkimtcov](https://github.com/VladislavEkimtcov) (the person
 running you is the owner), commits and pushes its work directly to `main`: no branch, no pull request. Run the tests first and keep `main` green; tags
 and releases only when the owner asks.
