@@ -4,6 +4,7 @@ another app (CarPlay) is in front.
 
     UI (surround.c) --Unix socket, tab-separated lines--> surroundd --IEC 61937 bursts--> aplay --S/PDIF--> amplifier
                                                              |--> cp_snd.py (as meego) --> MICOM: source 0x61, cluster text
+                                                             |--> can0 0x114: the cluster's Jukebox state, the song's time
 
 Three routes, chosen per format by the sound check in the UI:
     flag    the encoded frames as they are, S/PDIF channel status "not audio" (ALSA's iec958 device). A receiver that
@@ -52,9 +53,9 @@ for _p in (os.path.join(_HERE, 'vendor'), _HERE):
     if _p not in sys.path:
         sys.path.append(_p)
 import cp_clock  # noqa: E402,F401  (before our other modules: time.time() never jumps)
+import cp_can  # noqa: E402
 import cp_music  # noqa: E402
 import cp_snd  # noqa: E402
-import cp_tp  # noqa: E402
 import sr_car  # noqa: E402
 import sr_keep  # noqa: E402
 
@@ -288,7 +289,7 @@ class Engine(object):
     OFF_S = 5.0                          # the car is off: silence at once, the device is let go after this
     QUEUE_MAX = 100
 
-    def __init__(self, snd, source, data, output=Output, clock=time.time, log=None):
+    def __init__(self, snd, source, data, output=Output, clock=time.time, log=None, can=None):
         self.snd, self.source, self.output, self.clock = snd, source, output, clock
         self.log_out = log or (lambda s: None)
         self.lock = threading.RLock()
@@ -327,8 +328,8 @@ class Engine(object):
         self.reassert_at = None
         self.sames, self.last_event = 0, (None, 0.0)
         self.fights = []
-        self.scroll = cp_music.Scroller()
-        self.text_on = False
+        self.cluster = cp_music.Cluster(lambda s: self.snd.put(s), can, self.log)
+        self.line = None                 # the song, for the cluster
         self.fails = []
         self.autoresume = True
         self.car = None                  # sr_car.py, by main(); None: the car is taken to be on
@@ -562,6 +563,7 @@ class Engine(object):
         elif on and self.off_at is not None:
             self.log('the car is on again')
             self.off_at, self.interrupted = None, False
+            self.cluster.again(now)
             if self.paused_at is not None:
                 self.paused_at = now
             self.snd.put('base 0x%02x %d' % self.base)
@@ -703,7 +705,7 @@ class Engine(object):
             _p, title, artist, _a = self.queue[self.order[self.at]]
             if not hasattr(title, 'isnumeric'):
                 title, artist = title.decode('utf-8', 'replace'), artist.decode('utf-8', 'replace')
-            self.scroll.set(cp_music.song_line(title, artist), self.clock())
+            self.line = cp_music.song_line(title, artist)
 
     def _step(self, d, by_itself=False):
         if self.checking is not None or not self.order:
@@ -936,18 +938,27 @@ class Engine(object):
         """The driver wants a source of the car: it has it, and we stop."""
         self.fought_at = self.chose_at = None
         self.log('the driver chose source 0x%02x' % a)
+        over_us = self.base is not None and self.base[0] == a    # its app thinks it was on all along: it draws nothing
         self.base = (a, b)
         self.ours = self.interrupted = False
         self.snd.put('away')
-        self._text_off()
+        self._text_off(replay=False)
+        if over_us:
+            self.snd.put('paint 0x%02x' % a)
         self._stop()
         self.note, self.other_at, self.why = 'other', now, 'car'
 
-    def _text_off(self):
-        self.scroll.clear()
-        if self.text_on:
-            self.text_on = False
-            self.snd.put('text %s' % cp_tp.hexs(cp_snd.TP_CLEAR))
+    def _text_off(self, replay=True):
+        self.cluster.off(replay)
+
+    def _show(self, now):
+        """The cluster: also when nothing of ours is on, to know the car's own state."""
+        if self.ours and self.off_at is None and self.state in ('play', 'pause'):
+            self.cluster.show(None if self.checking is not None else self.line, now)
+        secs = None
+        if self.track is not None and self.checking is None:
+            secs = int(max(0.0, self.track.pos - LATENCY))
+        self.cluster.tick(now, 0, secs, quiet=self.held or self.state != 'play' or self.off_at is not None)
 
     def _end_output(self):
         out, self.out = self.out, None
@@ -991,6 +1002,7 @@ class Engine(object):
                 out, why = self.dead.pop(0)
                 if out is self.out:
                     self._output_ended(why, now)
+            self._show(now)
             if self.off_at is not None:
                 if self.out is not None and now - self.off_at > self.OFF_S:
                     self._end_output()
@@ -1008,10 +1020,6 @@ class Engine(object):
                     self.snd.put('main 1')
                 if self.out is None and self.track is not None:
                     self._begin()
-                if not self.held and self.checking is None and self.state == 'play':
-                    t = self.scroll.step(now)
-                    if t is not None and self.snd.put('text %s' % cp_tp.hexs(cp_snd.tp_line(t))):
-                        self.text_on = True
         finally:
             self.lock.release()
 
@@ -1300,7 +1308,8 @@ def main():
             return cp_music.LineProc.start(self)
     snd = Snd('cp_snd', None, None, lambda s: box[0].on_snd(s), log)
     data = os.path.join(os.environ.get('G80_APP_DIR') or os.path.dirname(_HERE), 'data')
-    e = Engine(snd, CarLog(os.environ.get('G80_SURROUND_CARLOG') or cp_music.CAR_LOG), data, log=log)
+    e = Engine(snd, CarLog(os.environ.get('G80_SURROUND_CARLOG') or cp_music.CAR_LOG), data, log=log,
+               can=None if fake else lambda: cp_can.CanSocket('can0', [cp_music.CLUSTER_ID]))
     box.append(e)
 
     class Car(cp_music.LineProc):

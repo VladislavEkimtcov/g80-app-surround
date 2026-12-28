@@ -14,7 +14,7 @@ Does NOT belong here -> goes to:
 Never commit: music, covers, disc images, lists of somebody's collection; OEM firmware bytes; anything recorded in a car; the voice of an operating
 system (Apple's and Microsoft's may not be given to others).
 
-**`vendor/` is a copy** of `cp_clock.py`, `cp_music.py`, `cp_snd.py`, `cp_tp.py` from `g80-app-carplay`. Change them there first, then copy; both apps
+**`vendor/` is a copy** of `cp_can.py`, `cp_clock.py`, `cp_music.py`, `cp_snd.py`, `cp_tp.py` from `g80-app-carplay`. Change them there first, then copy; both apps
 switch the car's source, so they must do it the same way.
 
 Contracts: specs live in `g80-platform/specs` (30 launcher, `audio ...` lines; 90 packages); change them there first.

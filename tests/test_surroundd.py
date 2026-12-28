@@ -105,6 +105,18 @@ class Source(object):
         return e
 
 
+class Can(object):
+    def __init__(self):
+        self.inbox, self.sent = [], []
+
+    def recv(self):
+        return self.inbox.pop(0) if self.inbox else None
+
+    def send(self, i, d):
+        self.sent.append(d)
+        return i == 0x114
+
+
 class Out(object):
     """An output the test pulls by hand."""
     def __init__(self, kind, route, pull, ended):
@@ -691,6 +703,49 @@ class Car(unittest.TestCase):
         self.run_for(200)
         self.assertEqual((self.e.auto, self.outs, self.e.snapshot()), (None, [], None))
 
+    def test_cluster(self):
+        """The cluster shows our input, the time and the song; the car's own radio, a call, a pause and the end."""
+        can = self.e.cluster.can = Can()
+        xm, state = b'\xb1\xe0' + b'\xff' * 6, sd.cp_music.state_frame
+        can.inbox = [(0x114, xm)]
+        self.run_for(1)
+        self.assertEqual(can.sent, [])                           # not ours yet
+        self.go()
+        self.run_for(1)
+        self.assertEqual(can.sent, [state(secs=0)])
+        self.assertEqual(len([x for x in self.snd.sent if x.startswith('text')]), 1)
+        self.e.track.close()
+        self.e.track = sd.Track(os.path.join(DATA, 'check.ac3'))      # 7.9 s
+        self.e.track.seek(5.5)
+        self.run_for(1)
+        self.assertEqual(can.sent[1:], [state(secs=5)])
+        can.inbox = [(0x114, xm)]
+        self.run_for(2)
+        self.assertEqual(can.sent[2:], [state(secs=5)])          # the radio underneath wrote: ours again
+        can.inbox = [(0x114, b'\x72' + b'\xff' * 7)]
+        self.src.ev = [('mix', 2, 1)]
+        self.e.track.seek(6.5)
+        self.run_for(5)
+        self.assertEqual(len(can.sent), 3)                       # a call stays there
+        can.inbox = [(0x114, b'\x73' + b'\xff' * 7)]
+        self.src.ev = [('mix', 2, 0)]
+        self.run_for(3)
+        self.assertEqual(can.sent[3:], [state(secs=6)])
+        self.e.command('pause')
+        self.run_for(5)
+        self.assertEqual(len(can.sent), 4)
+        self.e.command('stop')
+        self.run_for(1)
+        self.assertEqual((can.sent[-1], self.snd.sent[-1], self.e.cluster.on), (xm, 'main 0', False))
+
+    def test_cluster_driver_picks_the_source_below(self):
+        """"SiriusXM" over SiriusXM: its app was never off and draws nothing by itself."""
+        self.src.base = (0xB0, 0)
+        self.go()
+        self.src.ev = [('chose', 100, 0), ('main', 0xB0, 0)]
+        self.run_for(1)
+        self.assertEqual((self.st()[1], self.snd.sent[-1]), ('stop', 'paint 0xb0'))
+
     def test_car_off_and_on(self):
         self.go()
         self.src.ev = [('power', 0, 0)]
@@ -702,7 +757,8 @@ class Car(unittest.TestCase):
         self.assertTrue(self.outs[0].stopped)
         self.src.ev = [('power', 1, 0), ('main', 0xB0, 0)]
         self.run_for(3)
-        self.assertEqual((self.st()[1], len(self.outs), self.snd.sent[-1]), ('play', 2, 'main 1'))
+        self.assertEqual((self.st()[1], len(self.outs)), ('play', 2))
+        self.assertEqual(['main', 'text'], [x.split()[0] for x in self.snd.sent[-2:]])   # and the cluster has the song again
         self.pull(20)
         self.assertGreater(self.e.track.at, at)
 
