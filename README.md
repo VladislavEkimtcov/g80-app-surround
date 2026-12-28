@@ -20,6 +20,8 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 
 - **Resume Playback** (on by default): when the car starts, the music goes on where it was, unless you had stopped it or chosen another source.
 - **Side menu** (MENU, or the three lines at the top right): Minimize, the car's own Sound Settings, shuffle, repeat, Resume Playback, sound check.
+- **SEEK**, on the wheel or the panel, is the next or previous song whatever is on the screen, also behind CarPlay or the car's own map (launcher 1.13.0
+  or later; with an older one the button stays the car's). While the car's own source plays, SEEK is the car's.
 - **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
 - **Search:** touch the keys, or turn the dial through them and push.
 

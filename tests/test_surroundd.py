@@ -593,6 +593,30 @@ class Shared(Car):
         self.run_for(3)
         self.assertEqual(self.st()[1], 'play')
 
+    def test_seek_key(self):
+        self.e.on_share('key next 1')                            # nothing of ours is on
+        self.assertEqual((self.st()[1], self.asked), ('stop', []))
+        self.go()
+        at = self.e.at
+        self.e.on_share('key next 1')
+        self.e.on_share('key next 0')
+        self.run_for(1)
+        self.assertEqual((self.e.at, self.st()[1]), (at + 1, 'play'))
+        self.e.on_share('key prev 1')
+        self.e.on_share('key prev 0')
+        self.run_for(1)
+        self.assertEqual((self.e.at, self.st()[1]), (at, 'play'))
+        self.e.on_share('hold')                                  # somebody speaks: the next song waits for the end
+        self.e.on_share('key next 1')
+        self.run_for(1)
+        self.assertEqual((self.e.at, self.e.share_held), (at + 1, True))
+        self.e.on_share('go')
+        self.e.on_share('stop music carplay')
+        self.e.on_share('key prev 1')
+        self.e.on_share('key nonsense 1')
+        self.e.on_share('key')
+        self.assertEqual((self.e.at, self.st()[1]), (at + 1, 'stop'))
+
     def test_hold_and_go(self):
         self.go()
         self.e.on_share('hold')

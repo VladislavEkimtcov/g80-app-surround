@@ -13,7 +13,8 @@
   and titles, get `Surround/` folders on the card. `tools/surround_pack.py`, `tools/flowgen.c` and `tools/flow_card.py` do the work today.
 - Not in the emulator: any S/PDIF output, the `iec958` device with the "not audio" flag, the level of the stereo mix.
 - The song shows on the cluster only as text (TP 0x4E2); CarPlay also sends the 0x114 state, we do not.
-- SEEK on the wheel works only while the app is in front.
+- **Car:** SEEK on the wheel and the panel = next / previous song, whatever is on the screen (launcher 1.13.0 sends it to the app that has the
+  music; older ones leave it to the car). Held, it does nothing more: winding would be nice.
 - Converter: titles of discs come from `list.json` by hand or by iTunes id. They can be read from the picture
   (take frame 20 or later: the first one often shows the song before) and look them up; compare lengths. A disc's own labels can be wrong
   (Rumours: Songbird and Silver Springs are swapped).

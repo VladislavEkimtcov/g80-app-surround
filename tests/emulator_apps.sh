@@ -2,8 +2,9 @@
 # Emulator E2E, the owner's way: the real launcher, the real UISM and AppSettings. Surround from its tile, Cover Flow's speed, the side menu's Sound
 # Settings and BACK, then the power goes while music plays: after the boot the song goes on by itself.
 #   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
-#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [cut]       pictures and logs: build/apps_e2e/
+#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [cut]       pictures and logs: build/apps_e2e/
 # share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
+# seek (launcher 1.13.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front.
 # The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); P="${G80_PLATFORM:-$D/../g80-platform}"; export G80_INSTANCE=${G80_INSTANCE:-1}
@@ -33,7 +34,7 @@ open_tile() {   # id, what the launcher's log says then. From the grid; a lost s
 menu() {
     echo "== the card: Surround with ten albums"
     local t; t=$(mktemp -d); mkdir -p "$t/S" "$t/D"
-    for i in 0 1 2 3 4 5 6 7 8 9; do mkdir "$t/S/Band $i - Record $i"; for k in 1 2; do for _ in $(seq 25); do cat "$D/data/check.ac3"; done > "$t/S/Band $i - Record $i/0$k Song $i.$k.ac3"; done
+    for i in 0 1 2 3 4 5 6 7 8 9; do mkdir "$t/S/Band $i - Record $i"; for k in 1 2 3 4; do for _ in $(seq 12); do cat "$D/data/check.ac3"; done > "$t/S/Band $i - Record $i/0$k Song $i.$k.ac3"; done
         ffmpeg -v error -f lavfi -i "testsrc2=size=400x400,hue=h=$((i * 36))" -frames:v 1 "$t/S/Band $i - Record $i/cover.jpg"; done
     "$D/build.sh" flowgen; "$D/build/host/surround/flowgen" "$t"/S/* >/dev/null
     echo '{"ac3": 3, "dts": 3}' > "$t/D/surround.json"
@@ -155,6 +156,31 @@ share() {
     "$emu" sd insert "$CARD" >/dev/null 2>&1
 }
 
+seek() {
+    echo "== SEEK on the wheel"
+    plays 1 || { now_playing; plays 4 || key ccp_push 2; plays 20; } || { bad "no music: $(gx "tail -5 $E")"; return; }
+    key hu_home 2; shot 16_home
+    local t; t=$(mktemp); cat > "$t" <<'P'
+# the number of the song that is on, from the service's own line
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect('/tmp/g80surround.sock')
+b = ''
+while '\nst\t' not in '\n' + b[:b.rfind('\n') + 1]:
+    b += s.recv(4096)
+print([x for x in b.split('\n') if x.startswith('st\t')][0].split('\t')[2])
+P
+    "$emu" push "$t" /tmp/song.py >/dev/null; rm -f "$t"; "$emu" push "$P/tests/keys_e2e_guest.py" /tmp/keys_e2e_guest.py >/dev/null
+    # an album of the card has four songs and goes round; previous within 4 s of a song's start is the one before
+    "$emu" exec 'SHOW="python /tmp/song.py" python /tmp/keys_e2e_guest.py press 64 64 65 65' 110 | tr -d '\r' | tee "$EV/seek.txt"
+    set -- $(sed -n 's/.*SHOWN //p' "$EV/seek.txt")
+    [ $# = 5 ] && [ "$2 $3" = "$((($1 + 1) % 4)) $((($1 + 2) % 4))" ] && ok "next, next: song $1, $2, $3" || bad "next, next: $*"
+    [ $# = 5 ] && [ "$4 $5" = "$2 $1" ] && ok "previous, previous: $4, $5" || bad "previous, previous: $*"
+    grep -q 'CAR \[\]' "$EV/seek.txt" && ok "the car did not see it" || bad "the car saw it"
+    gx "$SRC" | grep -q ' 61 ' && ok "the music plays on" || bad "the source changed: $(gx "$SRC")"
+}
+
 cut_power() {
     echo "== the power goes while music plays"
     sleep 12; gx "strings $DOC/resume.place" | cut -c1-60 | tee "$EV/place.txt"
@@ -169,5 +195,5 @@ cut_power() {
 "$emu" status | grep -q '^running' || { echo "the unit does not run" >&2; exit 2; }
 if ! curl -s -o /dev/null "$W/api/status"; then "$emu" web --port 8080 > "$EV/web.txt" 2>&1 & w=$!; trap 'pkill -P $w; kill $w' EXIT; sleep 3; fi
 [ $# -gt 0 ] || set -- menu share
-for x in "$@"; do case $x in menu) menu ;; share) share ;; cut) cut_power ;; esac; done
+for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; cut) cut_power ;; esac; done
 echo "RESULT $BAD failed"; [ $BAD = 0 ]

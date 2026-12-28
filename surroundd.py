@@ -983,6 +983,9 @@ class Engine(object):
                 self.note = 'app'
             elif self.grant is None:
                 pass                                             # lines can cross
+            elif p[:1] == ['key']:                               # SEEK, wheel or panel: ours while we have the sound
+                if self.grant == 'yes' and p[2:] == ['1'] and p[1] in ('next', 'prev'):
+                    self.command(p[1])
             elif p == ['hold']:
                 self.share_held, self.said_held, self.share_at = True, False, now
             elif p == ['go']:

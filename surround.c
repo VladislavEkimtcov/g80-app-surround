@@ -1,7 +1,8 @@
 /* surround.c: 5.1 albums from the card, in the manner of the iPod: a menu, Cover Flow, albums, artists, songs, Now
  * Playing. The sound is made by the app's service (surroundd.py), so it goes on behind other apps.
  *
- *   jog dial: move; push: open / play; BACK: one level up; tilt left/right and SEEK: previous / next song
+ *   jog dial: move; push: open / play; BACK: one level up; tilt left/right: previous / next song (SEEK: the service
+ *   gets it from the launcher, whatever is on the screen)
  *   touch: rows, covers, buttons, the time bar; lists scroll under the finger
  *   MENU, or the three lines at the top right: the side menu (the car's Sound screen, shuffle, resume playback ...)
  *
@@ -1630,7 +1631,7 @@ static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
     bubble_off(p);
     int t = top(p)->type;
     if (k == G80_KEY_MENU) { menu_open(p, !p->menu); tell(p); return; }
-    if (p->menu && k != G80_KEY_SEEK_NEXT && k != G80_KEY_SEEK_PREV) {
+    if (p->menu) {
         int d = k == G80_KEY_JOG ? n : k == G80_KEY_UP ? -1 : k == G80_KEY_DOWN ? 1 : 0;
         if (k == G80_KEY_BACK || k == G80_KEY_LEFT) p->menu = 0;
         else if (k == G80_KEY_PUSH) menu_press(p, p->menu_sel);
@@ -1648,8 +1649,6 @@ static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
     case G80_KEY_UP: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, -1); else move(p, -1); break;
     case G80_KEY_DOWN: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, 1); else move(p, 1); break;
     case G80_KEY_PUSH: open_sel(p); break;
-    case G80_KEY_SEEK_NEXT: if (t != S_CHECK) now_press(p, B_NEXT); break;
-    case G80_KEY_SEEK_PREV: if (t != S_CHECK) now_press(p, B_PREV); break;
     case G80_KEY_RIGHT:
         if (t == S_NOW) now_press(p, B_NEXT);
         else if (t == S_FLOW) move(p, 1);

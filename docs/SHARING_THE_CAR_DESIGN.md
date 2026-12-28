@@ -45,7 +45,7 @@ Read against: g80-platform `a2c1608` (launcher 1.10.0), g80-app-carplay `11aa1f7
 | 21 | Card pulled out | silence, then the car's source, in about 1 s | the services are killed; `cp_snd.py` survives and gives the source back [C] `L/svc.c:478-494`, `CP/cp_snd.py:302` | – |
 | 22 | An app crashes while it has the sound | the car's source is back; a waiting app gets its turn | the source is given back [C]; nobody else is told | 4 |
 | 23 | An app hangs while it has the sound | another app's turn comes within 5 s | waits for ever | 4, 7 |
-| 24 | SEEK on the wheel | next and previous of what is heard | CarPlay: only while its own music plays [C] `CP/lib/x15_live.py:1341`; Surround: never from the wheel | 8 |
+| 24 | SEEK on the wheel | next and previous of what is heard | built 2026-12-27: the launcher (1.13.0) gives it to the app that has the music (`g80-platform/specs/30_launcher.md` §12) | 8 |
 | 25 | Song title on the cluster | the title of what is heard | both write the same field | 5, 6 |
 
 ## 2. Rules, and one decision for each conflict
@@ -383,7 +383,7 @@ Item 1 is the change that session already plans. It can come at any time, also b
 
 * The ring over another app's music: `cpaudio.c` `play 3` (the media lane through the speech player) and `want speech` for an alert.
 * Directions on `0x00`, after the car has proven it. Only `cp_snd.py` changes. Our own `0x00` lines must be told from the map's, as `say_sent` does for `0x2A` [C] `CP/cp_music.py:838`.
-* Act on §3.8. SEEK for Surround: `audio key next`, from the app that has the wheel's buttons, by way of the launcher.
+* Act on §3.8. (SEEK for Surround: built 2026-12-27; the launcher itself has the wheel's buttons and sends `audio key next`.)
 
 ## 7. Tests
 
