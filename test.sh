@@ -516,6 +516,12 @@ shot 61_search_add
 tap 1110 36
 expect-title queue 2 0
 S
+echo "== names the unit cannot say: album.json has the accents, the folder has what readdir says of it"
+A="$T/accents"; mkdir -p "$A/Nobody - Test" "$A/Zo? - Test"
+echo x > "$A/Nobody - Test/07 D?j? Vu (ft. ?ngstr?m).ac3"; echo x > "$A/Zo? - Test/01 Something.ac3"
+printf '{"artist":"Nobody","album":"Test","tracks":[{"title":"Déjà Vu (ft. Ångström)","file":"07 Déjà Vu (ft. Ångström).ac3","secs":300}]}' > "$A/Nobody - Test/album.json"
+mkdir -p "$A/No List"; echo x > "$A/No List/02 Caf? del Mar.ac3"
+"$B/t_search" "$A" --paths > "$T/accents.txt" || fail "a song with an accent has no file: $(cat "$T/accents.txt")"
 echo "== no music"
 L="$T/none"; run c <<'S'
 parked 1

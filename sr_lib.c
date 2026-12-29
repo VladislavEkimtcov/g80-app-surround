@@ -64,7 +64,10 @@ static void add_song(raw_album *r, const char *title, const char *file, double s
     r->s = n;
     n = &r->s[r->a.n];
     memset(n, 0, sizeof *n);
-    n->path = join(r->a.dir, file);
+    int plain = 1;
+    for (const char *c = file; *c; c++) plain &= (unsigned char)*c < 0x80 && *c != '?';
+    if (!plain) n->path = g80_find_file(r->a.dir, file);        /* an accent: the unit spells it another way. Only then: each look at a file costs time */
+    if (!n->path) n->path = join(r->a.dir, file);
     n->title = strdup(title);
     n->secs = secs;
     n->no = ++r->a.n;
@@ -80,6 +83,24 @@ static void name_of(const char *file, char *out, size_t len)
     snprintf(out, len, "%s", *p ? p : file);
     char *d = strrchr(out, '.');
     if (d && d > out) *d = 0;
+}
+
+/* What readdir says is not UTF-8, and such text stops all drawing. The unit gives an accent as its one Latin-1 byte ("Caf\xe9"), Korean as pairs of
+ * bytes: the accent is put right, the rest is a '?'. */
+static void clean(char *t, size_t max)
+{
+    char *in = strdup(t);
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; p && *p && o + 4 < max;) {
+        int n = *p < 0x80 ? 1 : *p >= 0xC2 && *p < 0xE0 ? 2 : *p >= 0xE0 && *p < 0xF0 ? 3 : *p >= 0xF0 && *p < 0xF5 ? 4 : 0, k = 1;
+        while (k < n && (p[k] & 0xC0) == 0x80) k++;
+        if ((n == 3 && ((p[0] == 0xE0 && p[1] < 0xA0) || (p[0] == 0xED && p[1] > 0x9F))) || (n == 4 && ((p[0] == 0xF0 && p[1] < 0x90) || (p[0] == 0xF4 && p[1] > 0x8F)))) n = 0;
+        if (n && k == n) { memcpy(t + o, p, (size_t)n); o += (size_t)n; p += n; }
+        else if (*p >= 0xA1 && p[1] < 0x80) { t[o++] = (char)(0xC0 | *p >> 6); t[o++] = (char)(0x80 | (*p & 0x3F)); p++; }
+        else { t[o++] = '?'; p += p[1] >= 0x80 ? 2 : 1; }
+    }
+    if (in) t[o] = 0;
+    free(in);
 }
 
 static int load_album(raw_album *r, const char *dir, const char *folder)
@@ -104,6 +125,7 @@ static int load_album(raw_album *r, const char *dir, const char *folder)
     snprintf(title, sizeof title, "%.255s", folder);
     char *dash = strstr(artist, " - ");
     if (dash) { *dash = 0; snprintf(title, sizeof title, "%.255s", folder + (dash - artist) + 3); }
+    clean(artist, sizeof artist); clean(title, sizeof title);
     r->a.artist = strdup(g80j_gets(j, "artist", dash ? artist : "Unknown artist"));
     r->a.title = strdup(g80j_gets(j, "album", title));
     r->a.genre = strdup(g80j_gets(j, "genre", ""));
@@ -122,7 +144,7 @@ static int load_album(raw_album *r, const char *dir, const char *folder)
             }
         if (d) closedir(d);
         if (n) qsort(names, (size_t)n, sizeof *names, cmp_str);
-        for (int i = 0; i < n; i++) { name_of(names[i], title, sizeof title); add_song(r, title, names[i], 0); free(names[i]); }
+        for (int i = 0; i < n; i++) { name_of(names[i], title, sizeof title); clean(title, sizeof title); add_song(r, title, names[i], 0); free(names[i]); }
         free(names);
     }
     return r->a.n;
@@ -151,7 +173,7 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
         DIR *d = opendir(roots[k]);
         for (struct dirent *e; d && (e = readdir(d)) && n < MAX_ALBUMS && total < MAX_SONGS;) {
             if (e->d_name[0] == '.') continue;
-            char *p = join(roots[k], e->d_name);
+            char *p = g80_find_file(roots[k], e->d_name);
             if (p && !stat(p, &st) && S_ISDIR(st.st_mode)) {
                 raw_album *m = realloc(raw, sizeof *m * (size_t)(n + 1));
                 if (m) {

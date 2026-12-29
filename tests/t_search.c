@@ -1,7 +1,9 @@
 /* t_search.c: the search of sr_lib.c.  t_search ROOT        the checks (a library made by test.sh)
- *                                      t_search ROOT QUERY  the first hits, to look at a real library */
+ *                                      t_search ROOT QUERY  the first hits, to look at a real library
+ *                                      t_search ROOT --paths  every song: its path must open (exit 1 = one does not) */
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include "sr_lib.h"
 
 static const char *name(const sr_lib *l, const sr_hit *h)
@@ -16,6 +18,15 @@ int main(int c, char **v)
     const char *root[1] = { v[1] };
     int bad = 0;
     sr_lib_load(&l, root, 1);
+    if (c > 2 && !strcmp(v[2], "--paths")) {
+        for (int i = 0; i < l.nsongs; i++) {
+            int no = access(l.songs[i].path, R_OK) != 0;
+            bad += no;
+            if (no || l.nsongs < 20) printf("%s %s = %s\n", no ? "MISSING" : "ok", l.songs[i].title, l.songs[i].path);
+        }
+        printf("%d songs, %d missing\n", l.nsongs, bad);
+        return bad || !l.nsongs;
+    }
     if (c > 2) {
         int n = sr_lib_search(&l, v[2], h, 4000);
         printf("%s: %d\n", v[2], n);
