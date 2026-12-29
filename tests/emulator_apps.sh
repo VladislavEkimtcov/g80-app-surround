@@ -2,12 +2,13 @@
 # Emulator E2E, the owner's way: the real launcher, the real UISM and AppSettings. Surround from its tile, Cover Flow's speed, the side menu's Sound
 # Settings and BACK, then the power goes while music plays: after the boot the song goes on by itself.
 #   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
-#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [cut]       pictures and logs: build/apps_e2e/
+#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [wind] [cut]       pictures and logs: build/apps_e2e/
 # share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
 # seek (launcher 1.18.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front: with the setting
-# "SEEK controls app music" off (the car's) and on (ours). It leaves the setting on.
+# "SEEK controls app music" off (the car's) and on (ours). It leaves the setting on. Run it after menu: it counts on songs in the order of their album, without a queue.
 # queue (0.7.0): + with a finger and with the dial, the title bar's button, the Queue screen's buttons, play from it; the queue after the
 # screen was closed, after the service died, at the end of a song, and with "cut" after the power went.
+# wind (0.8.0): the dial on Now Playing's time bar: on by 5 s a click, paused and playing, the start, the end, BACK.
 # The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); P="${G80_PLATFORM:-$D/../g80-platform}"; export G80_INSTANCE=${G80_INSTANCE:-1}
@@ -231,8 +232,8 @@ print('%s | %s | %s' % (st[1], q.get(st[2], '-'), ', '.join([q[i] for i in up]))
 P
     "$emu" push "$t" /tmp/qs.py >/dev/null; rm -f "$t"; }
 qs() { gx "python /tmp/qs.py $*" 15; }
-queue_is() {   # what, the expected line [, limit s]
-    until_guest "${3:-6}" "python /tmp/qs.py | grep -qx '$2'" && ok "$1: $2" || bad "$1: $(qs), not $2"; }
+queue_is() {   # what, the expected line [, limit s]; then the song starts again: its 95 s are over too soon on a busy computer
+    until_guest "${3:-6}" "python /tmp/qs.py | grep -qx '$2'" && ok "$1: $2" || bad "$1: $(qs), not $2"; qs seek_1 >/dev/null; }
 row() { tap "${2:-300}" $((213 + 96 * $1)); sleep "${3:-1.5}"; }       # line $1 of a list, from the top
 
 close_surround() {   # BACK until its screen is closed; at once when it is not open
@@ -271,6 +272,38 @@ queue() {
     plays 8 || key ccp_push 2; plays 1 || qs resume >/dev/null; plays 20 && ok "and plays" || bad "no music: $(gx "tail -5 $E")"; shot 25_after_kill
 }
 
+wind_at() { gx "python /tmp/at.py" 15; }         # STATE SONG SECONDS
+wind_is() {   # what, state, seconds from, to
+    local a; a=$(wind_at); set -- "$1" "$2" "$3" "$4" $a
+    [ "$5 $6" = "$2 $WS" ] && [ "$7" -ge "$3" ] && [ "$7" -le "$4" ] && ok "$1: $a" || bad "$1: '$a', not $2 $WS $3-$4"; }
+wind() {
+    local t p; t=$(mktemp); cat > "$t" <<'P'
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3)
+s.connect('/tmp/g80surround.sock')
+b = ''
+while '\nst\t' not in '\n' + b[:b.rfind('\n') + 1]:
+    b += s.recv(4096)
+f = [x for x in b.split('\n') if x.startswith('st\t')][0].split('\t')
+print('%s %s %d' % (f[1], f[2], round(float(f[3]))))
+P
+    "$emu" push "$t" /tmp/at.py >/dev/null; rm -f "$t"
+    echo "== the dial on the time bar"
+    apps; close_surround; now_playing || { bad "Surround does not open: $(gx "tail -5 $LL")"; return; }
+    plays 4 || key ccp_push 2; plays 20 || { bad "no music: $(gx "tail -5 $E")"; return; }
+    jog -9; shot 26_bar; key ccp_push 1; jog -30 2; key ccp_push 2          # the start, then paused
+    set -- $(wind_at); WS=$2; p=$3; [ "$1" = pause ] && [ "$p" -lt 12 ] && ok "back at the start, paused: $*" || bad "not paused at the start: $*"
+    jog 4 2; wind_is "four clicks on, still paused" pause $((p + 19)) $((p + 21)); shot 27_wind
+    jog -2 2; wind_is "two back" pause $((p + 9)) $((p + 11))
+    jog 60 5; wind_is "far beyond the end: 3 s are left, the same song" pause 91 92; shot 28_wind_end
+    jog -5 2; set -- $(wind_at); p=$3; key ccp_push 3; wind_is "play goes on there" play $((p + 1)) $((p + 9))
+    jog -4 2; wind_is "turned while it plays: it plays on from there" play $((p - 19)) $((p - 4))
+    gx 'pgrep aplay' | grep -q . && gx "$SRC" | grep -q ' 61 ' && ok "the sound goes on" || bad "no sound: $(gx "tail -5 $E")"
+    gx "grep -cE 'the player ended|skipped' $E" | grep -q '^0' && ok "the player never stopped, no damaged frame" || bad "$(gx "grep -E 'the player ended|skipped' $E")"
+    key ccp_back 1.5; shot 29_after_back; gx "grep -E 'open surround|closed surround' $LL | tail -1" | grep -q open && ok "BACK ends it, Now Playing stays" || bad "BACK closed the app"
+}
+
 cut_power() {
     echo "== the power goes while music plays"
     sleep 12; gx "strings $DOC/resume.place" | cut -c1-60 | tee "$EV/place.txt"
@@ -286,5 +319,5 @@ cut_power() {
 "$emu" status | grep -q '^running' || { echo "the unit does not run" >&2; exit 2; }
 if ! curl -s -o /dev/null "$W/api/status"; then "$emu" web --port 8080 > "$EV/web.txt" 2>&1 & w=$!; trap 'pkill -P $w; kill $w' EXIT; sleep 3; fi
 [ $# -gt 0 ] || set -- menu share
-for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; cut) cut_power ;; esac; done
+for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; wind) wind ;; cut) cut_power ;; esac; done
 echo "RESULT $BAD failed"; [ $BAD = 0 ]
