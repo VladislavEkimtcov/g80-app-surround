@@ -1,7 +1,7 @@
 # Open
 
-- **Car and emulator, 0.7.0:** the queue. Tested on the Mac only (screen and service together, with a stand-in for the sound). To look at in the car: is
-  the + easy to hit while driving, does the tilt to the right queue a song, does the queue come back after the car was off.
+- **Car, 0.8.0:** moving within a song with the dial. To look at: 5 s a click, 10 s after 4 fast clicks, 20 s after 12 (`seek_turn` in `surround.c`; fast:
+  less than 160 ms between two), does the amplifier play on without a click after each move.
 - **Car, 0.4.0:** "SiriusXM" by voice over our music gets the sound; a cancelled command gives ours back; `sound_log.txt` on the card says what
   happened.
 - **Car, 0.5.0:** Minimize in the side menu (emulator: the music plays on, the tile opens Now Playing again).

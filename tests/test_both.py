@@ -93,6 +93,86 @@ class Both(unittest.TestCase):
             self.line.sendall(('key %s press%s\n' % (k.partition(' ')[0], k[3:] if k[:4] == 'jog ' else '')).encode())
             time.sleep(0.25)
 
+    def player(self):
+        """What the service says of itself: state, entry, seconds."""
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(self.d + '/s')
+        b = b''
+        while b.count(b'\n') < 1:
+            b += s.recv(4096)
+        s.close()
+        f = b.decode().split('\n')[0].split('\t')
+        return f[1], int(f[2]), float(f[3])
+
+    def test_winding(self):
+        self.key('jog 2', 'push', 'push')
+        self.expect('tracks 0')
+        self.key('push')
+        self.expect('now One1 1')
+        self.key('jog -1')
+        self.expect('now One1 0')
+        self.key('jog -1')                                       # from "previous" on to the time bar, and back
+        self.expect('now One1 -1')
+        self.key('jog 1')
+        self.expect('now One1 0')
+        self.key('jog -1', 'push')
+        self.expect('now One1 seek')
+        self.key('push')                                         # pause
+        time.sleep(0.6)
+        st, i, at = self.player()
+        self.assertEqual((st, i), ('pause', 0))
+        self.key('jog 2')                                        # 10 s on; still paused
+        self.assertAlmostEqual(self.player()[2], at, delta=0.05)              # not sent yet: the driver may still be turning
+        time.sleep(0.7)
+        self.assertEqual(self.player()[:2], ('pause', 0))
+        self.assertAlmostEqual(self.player()[2], at + 10, delta=0.3)
+        self.key('jog -1')
+        time.sleep(0.7)
+        self.assertAlmostEqual(self.player()[2], at + 5, delta=0.3)
+        self.key('jog -30')                                      # the start
+        time.sleep(0.7)
+        self.assertEqual(self.player(), ('pause', 0, 0.0))
+        self.key('jog 40')                                       # the end: not the next song
+        time.sleep(0.7)
+        st, i, at = self.player()
+        self.assertEqual((st, i), ('pause', 0))
+        self.assertTrue(154 < at < 156, at)
+        self.key('jog -12', 'back')                              # BACK: done, the place just chosen counts; still in Now Playing
+        self.expect('now One1 -1')
+        time.sleep(0.4)
+        st, i, at2 = self.player()
+        self.assertEqual((st, i), ('pause', 0))
+        self.assertAlmostEqual(at2, at - 100, delta=0.3)
+        self.key('push', 'jog 1', 'push')                        # turn and push at once: plays from there
+        time.sleep(0.4)
+        st, i, at = self.player()
+        self.assertEqual((st, i), ('play', 0))
+        self.assertTrue(at2 + 4 < at < at2 + 20, (at2, at))
+        self.key('jog 3')                                        # playing goes on from the new place
+        time.sleep(0.7)
+        st, i, at3 = self.player()
+        self.assertEqual((st, i), ('play', 0))
+        self.assertTrue(at + 14 < at3 < at + 40, (at, at3))
+        self.expect('now One1 seek')
+        self.key('jog 40')                                       # the song ends by itself: the dial is free again
+        self.expect('now One2 -1')
+        self.key('push')
+        self.expect('now One2 seek')
+        self.key('right')                                        # the dial tilted: the next song
+        self.expect('now One3 -1')
+        self.key('push')
+        self.expect('now One3 seek')
+        with open(self.d + '/car.log', 'a') as f:                # the driver takes the radio
+            f.write('x MMus[1]: y MW to Micom(6) : 01 10 00 02 B0 00\n')
+        self.expect('now One3 -1')
+        self.assertEqual(self.player()[:2], ('stop', 2))
+        self.key('push')
+        self.expect('now One3 seek')
+        self.p.send_signal(signal.SIGKILL)                       # nobody there to wind for
+        self.p.wait()
+        self.expect('now One3 -1')
+
     def test_queue(self):
         self.key('jog 2', 'push', 'push')                        # Albums, the first album
         self.expect('tracks 0')

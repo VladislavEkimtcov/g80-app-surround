@@ -288,6 +288,7 @@ class Engine(object):
     SEEN_S = 3.0                         # for our own source to show up in the car's log
     OFF_S = 5.0                          # the car is off: silence at once, the device is let go after this
     QUEUE_MAX = 100
+    SEEK_END_S = 3.0                     # nobody winds nearer to the end of a song: that would be the next one (surround.c: SK_END)
 
     def __init__(self, snd, source, data, output=Output, clock=time.time, log=None, can=None):
         self.snd, self.source, self.output, self.clock = snd, source, output, clock
@@ -315,6 +316,7 @@ class Engine(object):
         self.dead = []                   # outputs that ended by themselves, for tick()
         self.lead = 0.0
         self.resume_at = 0.0             # place in the song when no track is open
+        self.seeked = 0                  # the UI's number of the last seek that was dealt with
         self.checking = None             # (fmt, route) of a running sound check
         self.held = False                # silence instead of music: the car speaks
         self.base = None
@@ -401,12 +403,10 @@ class Engine(object):
                     self.track.seek(0)
                 else:
                     self._step(-1)
-            elif c == 'seek' and a:
-                if self.checking is None:
-                    if self.track is not None:
-                        self.track.seek(float(a[0]))
-                    else:
-                        self.resume_at = max(0.0, float(a[0]))
+            elif c == 'seek' and a:                              # seconds, the entry it is meant for, the UI's number for it
+                if len(a) > 2:
+                    self.seeked = int(a[2])
+                self._seek(float(a[0]), int(a[1]) if len(a) > 1 else None)
             elif c == 'stop':
                 self._stop()
             elif c == 'shuffle' and a:
@@ -442,9 +442,9 @@ class Engine(object):
                 st = 'check' if st == 'play' else 'wait'
             i = self.order[self.at] if 0 <= self.at < len(self.order) else -1
             pos = max(0.0, t.pos - (LATENCY if st in ('play', 'check') else 0)) if t else self.resume_at
-            return 'st\t%s\t%d\t%.1f\t%.1f\t%d\t%d\t%s\t%s\t%d\t%d' % (
+            return 'st\t%s\t%d\t%.1f\t%.1f\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d' % (
                 st, i, pos, t.secs if t else 0.0, self.shuffle, self.repeat, self.route or '-', self.note or '-',
-                self.qver, len(self.queue))
+                self.qver, len(self.queue), self.seeked, int(self.held))
         finally:
             self.lock.release()
 
@@ -681,7 +681,8 @@ class Engine(object):
             t.close()
             self.note = 'check-needed'
             return False
-        t.seek(self.resume_at)
+        # chosen while no file was open, by a length from album.json that may be wrong
+        t.seek(self.resume_at if self.resume_at < t.secs else t.secs - self.SEEK_END_S)
         self.track, self.route = t, r
         return True
 
@@ -738,6 +739,18 @@ class Engine(object):
             else:
                 self._stop()
         return self.track is not None
+
+    def _seek(self, secs, i=None):
+        """Another place in the current song. A frame is sent whole or not at all, so the amplifier's decoder stays locked.
+        Too late when the song has changed since: then nothing happens."""
+        if not secs < 1e6:
+            raise ValueError
+        if self.checking is not None or not 0 <= self.at < len(self.order) or i not in (None, self.order[self.at]):
+            return
+        if self.track is not None:
+            self.track.seek(min(secs, self.track.secs - self.SEEK_END_S))
+        else:
+            self.resume_at = max(0.0, secs)
 
     def _pause(self):
         if self.checking is not None:

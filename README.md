@@ -22,6 +22,9 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 - **Side menu** (MENU, or the three lines at the top right): Minimize, the car's own Sound Settings, shuffle, repeat, Resume Playback, sound check.
 - **SEEK**, on the wheel or the panel, is the next or previous song whatever is on the screen, also behind CarPlay or the car's own map (launcher 1.13.0
   or later; with an older one the button stays the car's). While the car's own source plays, SEEK is the car's.
+- **Moving within a song:** in Now Playing, turn the dial left past "previous" onto the time bar and push. Now turning moves the position: 5 seconds a
+  click, more when you spin it fast. Push is play or pause, BACK ends it. If the music plays, it goes on from the new place; if it is paused, it stays
+  paused. It stops 3 seconds before the end, so turning never skips to the next song. A touch on the bar works, too.
 - **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
 - **Queue:** touch **+** beside a song (in an album, Songs or Search) or **Add Album** under a cover; with the dial, tilt right on a song, or MENU, "Add to
   Queue" for whatever is selected. Queued songs play after the current one, then the album goes on. The tick takes a song out again. The button in the

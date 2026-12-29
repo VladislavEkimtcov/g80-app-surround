@@ -146,6 +146,70 @@ key back press
 key back press
 key back press
 S
+echo "== the dial on the time bar: a ring, then winding; the shown place follows at once"
+run t <<'S'
+parked 1
+key jog press 2
+key push press
+key push press
+key push press
+wait 1500
+expect-title now Song 1.01 1
+key jog press -9
+expect-title now Song 1.01 -1
+wait 100
+shot 62_bar_selected
+key push press
+expect-title now Song 1.01 seek
+key jog press 2
+wait 50
+shot 63_wind
+wait 200
+key jog press 9
+wait 50
+shot 64_wind_fast
+key push press
+wait 300
+shot 65_wind_paused
+key up press
+key jog press 30
+key jog press 30
+wait 500
+expect-title now Song 1.01 seek
+shot 66_wind_end
+key jog press -30
+key jog press -30
+wait 50
+shot 67_wind_start
+key back press
+expect-title now Song 1.01 -1
+key jog press 1
+expect-title now Song 1.01 0
+key jog press -1
+key push press
+tap 1000 400
+wait 100
+expect-title now Song 1.01 seek
+shot 68_wind_touch
+key menu press
+expect-title menu 0 of 8
+key menu press
+expect-title now Song 1.01 -1
+key push press
+tap 845 548
+wait 200
+expect-title now Song 1.02 2
+key jog press -9
+key push press
+key left press
+wait 200
+expect-title now Song 1.01 -1
+key back press
+expect-title Song 1.01 0
+key back press
+key back press
+key back press
+S
 echo "== the car's sound test has answered already"
 rm -rf "$T/data"; mkdir -p "$T/x29/x29_20261223_100000" "$T/x29/x30_20261223_100000"
 printf 'ref=all\nac3_flag=each\n' > "$T/x29/x29_20261223_100000/routes.txt"          # an older run does not count

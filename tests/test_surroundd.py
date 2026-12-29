@@ -6,6 +6,7 @@ import random
 import shutil
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -570,6 +571,65 @@ class Car(unittest.TestCase):
         old = b.replace(b'mode\t0\t0\t3\n', b'mode\t0\t0\n')       # as 0.6.0 wrote it
         self.assertNotEqual(old, b)
         self.assertEqual(sr_keep.parse_queue(old)['own'], 6)
+
+    def test_winding(self):
+        """Now Playing's time bar: whole frames from the chosen place, playing goes on, paused stays paused, never the next song."""
+        n = 1000
+        one = rd(os.path.join(DATA, 'check.ac3'))[:1792]
+        with open(self.files[0], 'wb') as f:                     # 32 s; each frame says which one it is
+            for i in range(n):
+                f.write(one[:100] + struct.pack('>I', i) + one[104:])
+
+        def which(b):
+            self.assertEqual((len(b), bytearray(b[:4])), (6144, bytearray(b'\x72\xF8\x1F\x4E')))
+            a = bytearray(b[8:8 + 1792])
+            a[::2], a[1::2] = a[1::2], a[::2]                    # back to the file's bytes
+            self.assertEqual(a[:100] + a[104:], bytearray(one[:100] + one[104:]))
+            return struct.unpack('>I', bytes(a[100:104]))[0]
+        self.go()
+        self.assertEqual(self.st()[11:], ['0', '0'])
+        at = which(self.pull())
+        self.assertEqual(which(self.pull()), at + 1)
+        self.e.command('seek\t16.01\t0\t71')                     # between two frames: the one that is running there
+        self.assertEqual((which(self.pull()), which(self.pull()), self.st()[1], self.st()[11]), (500, 501, 'play', '71'))
+        self.e.command('seek\t0\t0\t72')
+        self.assertEqual((which(self.pull()), len(self.outs)), (0, 1))                   # the same output: no gap
+        self.e.command('seek\t8\t1\t73')                         # meant for a song that is over: told, not done
+        self.assertEqual((which(self.pull()), self.st()[11]), (1, '73'))
+        self.e.command('pause')
+        quiet = self.e.quiet['ac3'][0]
+        self.e.command('seek\t8\t0\t74')
+        self.run_for(1)
+        self.assertEqual((self.pull(20), self.st()[1], self.st()[3]), (quiet, 'pause', '8.0'))
+        self.e.command('toggle')
+        while self.pull() == quiet:
+            pass
+        self.assertEqual((self.e.track.at, self.st()[1]), (251, 'play'))
+        for far in ('32', '1e5'):                                # the end: 3 s of it are left
+            self.e.command('seek\t%s\t0\t75' % far)
+            self.assertEqual((which(self.pull()), self.st()[2]), (906, '0'))
+        for bad in ('nan', 'inf', 'x', ''):
+            self.e.command('seek\t%s\t0\t76' % bad)
+            self.assertEqual(self.e.track.at, 907)
+        self.src.ev = [('mix', 0x01, 1)]                         # the car speaks: silent, and the place can be chosen all the same
+        self.run_for(0.2)
+        self.assertEqual(self.st()[12], '1')
+        self.e.command('seek\t4\t0\t77')
+        self.assertEqual((self.pull(3), self.e.track.at), (quiet, 125))
+        self.src.ev = [('mix', 0x01, 0)]
+        self.run_for(2)
+        while self.pull() == quiet:
+            pass
+        self.assertEqual((self.e.track.at, self.st()[12]), (126, '0'))
+        self.e.command('stop')                                   # no file is open: play goes on there
+        self.e.command('seek\t20\t0\t78')
+        self.assertEqual((self.st()[1], self.st()[3]), ('stop', '20.0'))
+        self.e.command('toggle')
+        self.assertEqual(self.e.track.at, 625)
+        self.e.command('stop')
+        self.e.command('seek\t500\t0\t79')                       # album.json said it was longer
+        self.e.command('toggle')
+        self.assertEqual((self.e.at, self.e.track.at), (0, 906))
 
     def test_missing_file_is_skipped(self):
         os.unlink(self.files[1])

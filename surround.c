@@ -3,6 +3,8 @@
  *
  *   jog dial: move; push: open / play; BACK: one level up; tilt left/right: previous / next song (SEEK: the service
  *   gets it from the launcher, whatever is on the screen)
+ *   Now Playing: the dial to the left of "previous" is on the time bar; push there: the dial winds the song (push: play /
+ *   pause, BACK: done)
  *   touch: rows, covers, buttons, the time bar; lists scroll under the finger
  *   MENU, or the three lines at the top right: the side menu (the car's Sound screen, shuffle, resume playback ...)
  *   the queue: + beside a song (dial: tilt right on it), or the side menu for what is selected; its songs play after the
@@ -102,6 +104,14 @@ typedef struct {
     /* side menu */
     int menu, menu_sel, menu_it[8], menu_n;
     int resume;                 /* go on by itself after the start of the car */
+    int len_of; double len;     /* the last song the player had open, and its real length: it names none while it is stopped */
+    /* winding: the dial on the time bar */
+    int sk_on;                  /* the dial winds */
+    double sk_to;               /* the place that was chosen; -1: none, the player's counts */
+    int sk_i, sk_gen;           /* in this song of this list */
+    int sk_t;                   /* the timer that sends it after the last click; 0: sent */
+    int sk_id; uint64_t sk_sent, sk_ack;        /* its number, when it was sent, when the player had it */
+    int sk_run, sk_dir; uint64_t sk_click;      /* clicks in one fast turn */
     int min;                    /* 1: Minimize was picked; 2: opened again where it was, the player's list is not here yet */
     char min_at[600], min_q[64];        /* the screens Minimize left, as in surround.json; the search */
 } app;
@@ -110,13 +120,24 @@ static screen *top(app *p) { return &p->st[p->depth]; }
 static int playing(const app *p) { return !strcmp(p->ps.state, "play"); }
 static int active(const app *p) { return playing(p) || !strcmp(p->ps.state, "pause") || !strcmp(p->ps.state, "wait"); }
 static int cur_song(const app *p) { return p->ps.i >= 0 && p->ps.i < p->nq ? p->q[p->ps.i] : -1; }
+static double song_len(const app *p)
+{
+    int s = cur_song(p);
+    return p->ps.dur > 0 ? p->ps.dur : s < 0 ? 0 : s == p->len_of ? p->len : p->lib.songs[s].secs;
+}
+static double pos_player(app *p)        /* as the player says; it stands still while the car speaks */
+{
+    double t = p->ps.pos, d = song_len(p);
+    if (playing(p) && !p->ps.held) t += (double)(g80_now_ms(p->a) - p->ps_at) / 1000;
+    return t > d && d > 0 ? d : t;
+}
+/* What is shown. A place just chosen counts until the player has it; then until the sound is there, which is a moment behind. */
 static double pos_now(app *p)
 {
-    double t = p->ps.pos;
-    if (playing(p)) t += (double)(g80_now_ms(p->a) - p->ps_at) / 1000;
-    int s = cur_song(p);
-    double d = p->ps.dur > 0 ? p->ps.dur : s >= 0 ? p->lib.songs[s].secs : 0;
-    return t > d && d > 0 ? d : t;
+    double t = pos_player(p);
+    if (p->sk_to < 0 || p->sk_i != p->ps.i || p->sk_gen != p->gen) return t;
+    if (p->sk_t || !p->sk_ack) return p->sk_to;
+    return t < p->sk_to && p->sk_to - t < 1 ? p->sk_to : t;
 }
 
 /* ---------------------------------------------------------------- covers */
@@ -837,7 +858,7 @@ static void flow_report(app *p)         /* on leaving: is the car fast enough? *
 }
 
 /* ---------------------------------------------------------------- Now Playing */
-enum { B_PREV, B_PLAY, B_NEXT, B_SHUFFLE, B_REPEAT, B_QUEUE, B_N };
+enum { B_BAR = -1, B_PREV, B_PLAY, B_NEXT, B_SHUFFLE, B_REPEAT, B_QUEUE, B_N };
 #define NX 500
 #define NW 740
 #define BAR_Y 392
@@ -856,12 +877,45 @@ static void bubble(app *p, const char *what, unsigned ms)
 }
 static void bubble_off(app *p) { if (p->say_t) { g80_timer_cancel(p->a, p->say_t); bubble_end(p->a, p); } }
 
+/* The time bar. Selected: a ring. Winding: thick, a big knob, and the chosen time in large figures above it. */
+static void draw_bar(app *p, cairo_t *cr)
+{
+    double pos = pos_now(p), dur = song_len(p), k = dur > 0 ? pos / dur : 0, full = NW - 12, kx = 7 + k * (NW - 26);
+    int wind = p->sk_on, sel = !wind && top(p)->sel == B_BAR;
+    double h = wind ? 30 : sel ? 18 : 14, y = BAR_Y + 7 - h / 2, w = kx + h / 2;
+    char t[40], u[44];
+    if (sel) g80_focus_ring(cr, NX - 16, BAR_Y - 16, full + 32, 46, 23);
+    g80_round_rect(cr, NX, y, full, h, h / 2);
+    g80_set_color(cr, wind ? 0x4a5563ffu : 0x39424dffu);
+    cairo_fill(cr);
+    g80_round_rect(cr, NX, y, w < h ? h : w > full ? full : w, h, h / 2);
+    g80_set_color(cr, COL_SEL1);
+    cairo_fill(cr);
+    cairo_arc(cr, NX + kx, BAR_Y + 7, wind ? 26 : 14, 0, 2 * M_PI);
+    g80_set_color(cr, G80_COL_TEXT);
+    cairo_fill(cr);
+    if (wind) {
+        cairo_arc(cr, NX + kx, BAR_Y + 7, 14, 0, 2 * M_PI);
+        g80_set_color(cr, COL_SEL2);
+        cairo_fill(cr);
+    }
+    mmss(t, sizeof t, pos);
+    if (wind) {
+        double tw = g80_text_width(cr, G80_FONT_BOLD, 72, t), x = NX + kx - tw / 2;
+        g80_text(cr, G80_FONT_BOLD, 72, x < NX ? NX : x > NX + full - tw ? NX + full - tw : x, BAR_Y - 34, G80_COL_TEXT, t);
+    } else g80_text(cr, G80_FONT_REGULAR, 30, NX, BAR_Y + 58, G80_COL_TEXT2, t);
+    mmss(t, sizeof t, dur - floor(pos));
+    snprintf(u, sizeof u, "-%s", t);
+    g80_text(cr, G80_FONT_REGULAR, 30, NX + full - g80_text_width(cr, G80_FONT_REGULAR, 30, u), BAR_Y + 58, G80_COL_TEXT2, u);
+}
+
 static void draw_now(app *p, cairo_t *cr)
 {
     int s = cur_song(p);
     const sr_song *g = s >= 0 ? &p->lib.songs[s] : NULL;
     const sr_album *al = g ? &p->lib.albums[g->album] : NULL;
-    char t[120], u[40];
+    char t[120];
+    double x, w;
     top_bar(p, cr, "Now Playing");
     draw_cover(p, cr, g ? g->album : -1, 48, TOP + 28, BIG, 110);
     text_cut(cr, G80_FONT_BOLD, 46, NX, 158, NW, G80_COL_TEXT, g ? g->title : p->ps.i < 0 ? "Nothing is playing" : "This song is not on the card");
@@ -871,31 +925,18 @@ static void draw_now(app *p, cairo_t *cr)
         text_cut(cr, G80_FONT_REGULAR, 32, NX, 262, NW, G80_COL_TEXT2, t);
     }
     if (p->ps.i >= p->own) snprintf(t, sizeof t, "From the queue"); else snprintf(t, sizeof t, "%d of %d", p->ps.i + 1, p->own);
-    double x = NX + g80_text(cr, G80_FONT_REGULAR, 30, NX, 334, G80_COL_TEXT2, t) + 24;
-    int fmt = g ? sr_is_dts(g->path) : 0;
-    snprintf(t, sizeof t, "%s %s", FMT_NAME[fmt], !strcmp(p->ps.route, "stereo") || p->routes[fmt] == R_STEREO ? "stereo" : "5.1");
-    double w = g80_text_width(cr, G80_FONT_BOLD, 30, t);
-    g80_round_rect(cr, x, 302, w + 28, 44, 8);
-    g80_set_color(cr, 0x26303bffu);
-    cairo_fill(cr);
-    x += 14 + g80_text(cr, G80_FONT_BOLD, 30, x + 14, 334, COL_SEL1, t) + 28;
-    if (!strcmp(p->ps.state, "wait")) g80_text(cr, G80_FONT_REGULAR, 30, x, 334, G80_COL_WARN, "Starting...");
-    double pos = pos_now(p), dur = p->ps.dur > 0 ? p->ps.dur : g ? g->secs : 0;
-    g80_round_rect(cr, NX, BAR_Y, NW - 12, 14, 7);
-    g80_set_color(cr, 0x39424dffu);
-    cairo_fill(cr);
-    double k = dur > 0 ? pos / dur : 0;
-    g80_round_rect(cr, NX, BAR_Y, 14 + k * (NW - 26), 14, 7);
-    g80_set_color(cr, COL_SEL1);
-    cairo_fill(cr);
-    cairo_arc(cr, NX + 7 + k * (NW - 26), BAR_Y + 7, 14, 0, 2 * M_PI);
-    g80_set_color(cr, G80_COL_TEXT);
-    cairo_fill(cr);
-    mmss(t, sizeof t, pos);
-    g80_text(cr, G80_FONT_REGULAR, 30, NX, BAR_Y + 58, G80_COL_TEXT2, t);
-    mmss(u, sizeof u, dur - floor(pos));
-    snprintf(t, sizeof t, "-%s", u);
-    g80_text(cr, G80_FONT_REGULAR, 30, NX + NW - 12 - g80_text_width(cr, G80_FONT_REGULAR, 30, t), BAR_Y + 58, G80_COL_TEXT2, t);
+    if (!p->sk_on) {                                             /* else the chosen time is there */
+        x = NX + g80_text(cr, G80_FONT_REGULAR, 30, NX, 334, G80_COL_TEXT2, t) + 24;
+        int fmt = g ? sr_is_dts(g->path) : 0;
+        snprintf(t, sizeof t, "%s %s", FMT_NAME[fmt], !strcmp(p->ps.route, "stereo") || p->routes[fmt] == R_STEREO ? "stereo" : "5.1");
+        w = g80_text_width(cr, G80_FONT_BOLD, 30, t);
+        g80_round_rect(cr, x, 302, w + 28, 44, 8);
+        g80_set_color(cr, 0x26303bffu);
+        cairo_fill(cr);
+        x += 14 + g80_text(cr, G80_FONT_BOLD, 30, x + 14, 334, COL_SEL1, t) + 28;
+        if (!strcmp(p->ps.state, "wait")) g80_text(cr, G80_FONT_REGULAR, 30, x, 334, G80_COL_WARN, "Starting...");
+    }
+    draw_bar(p, cr);
     for (int i = 0; i < B_N; i++) {
         double y, h;
         now_btn(i, &x, &y, &w, &h);
@@ -906,6 +947,7 @@ static void draw_now(app *p, cairo_t *cr)
         if (sel) g80_focus_ring(cr, x, y, w, h, 14);
         double cx = x + w / 2, cy = y + h / 2;
         uint32_t c = i >= B_SHUFFLE ? (on ? COL_SEL1 : 0x8794a1ffu) : G80_COL_TEXT;
+        if (p->sk_on && i != B_PLAY) c = 0x4a5563ffu;            /* the dial does not reach them now */
         if (i == B_PLAY) play_glyph(cr, cx, cy, 52, playing(p) || !strcmp(p->ps.state, "wait"), c);
         else if (i == B_PREV || i == B_NEXT) {
             double q = i == B_NEXT ? 1 : -1;
@@ -1348,6 +1390,7 @@ static void tell(app *p)
     char t[200];
     static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "queue", "check" };
     int s = cur_song(p);
+    if (p->sk_on && g80_headless(p->a)) { snprintf(t, sizeof t, "now %.150s seek", s >= 0 ? p->lib.songs[s].title : "-"); g80_set_title(p->a, t); return; }
     if (p->menu && g80_headless(p->a)) { snprintf(t, sizeof t, "menu %d of %d", p->menu_sel, p->menu_n); g80_set_title(p->a, t); return; }
     if (top(p)->type == S_QUEUE && g80_headless(p->a)) snprintf(t, sizeof t, p->qu_zone ? "queue %d button %d" : "queue %d", p->nup, p->qu_sel);
     else if (top(p)->type == S_CHECK) snprintf(t, sizeof t, "check %d %s", p->ck_step, ROUTE[p->ck_route]);
@@ -1356,6 +1399,77 @@ static void tell(app *p)
     else snprintf(t, sizeof t, "%s%s%s", N[top(p)->type], top(p)->type == S_SEARCH && p->sr_q[0] ? " " : "", top(p)->type == S_SEARCH ? p->sr_q : "");
     if (g80_headless(p->a)) { char u[300]; snprintf(u, sizeof u, "%s %d", t, top(p)->sel); g80_set_title(p->a, u); }
     else g80_set_title(p->a, s >= 0 && active(p) ? p->lib.songs[s].title : "");
+}
+
+/* ---------------------------------------------------------------- winding: the dial on the time bar */
+#define SK_WAIT 350             /* ms after the last click: one seek for a whole turn, so the sound does not stutter */
+#define SK_FAST 160             /* ms between two clicks: closer together is a fast turn */
+#define SK_END 3                /* s: nearer to the end nobody winds, or the next song would come (surroundd.py has the same) */
+
+static void seek_send(app *p)
+{
+    if (p->sk_t) g80_timer_cancel(p->a, p->sk_t);
+    p->sk_t = 0;
+    if (p->sk_i != p->ps.i || p->sk_gen != p->gen || !sr_up(p->link)) { p->sk_to = -1; return; }
+    sr_send(p->link, "seek\t%.2f\t%d\t%d", p->sk_to, p->sk_i, ++p->sk_id);
+    p->sk_sent = g80_now_ms(p->a); p->sk_ack = 0;
+}
+static void seek_due(g80_app *a, void *ud) { app *p = ud; p->sk_t = 0; seek_send(p); g80_redraw(a); }
+
+static void seek_to(app *p, double to, int now)
+{
+    double had = pos_now(p), max = song_len(p) - SK_END;
+    if (max < 0) max = 0;
+    if (to > max) to = had > max ? had : max;
+    if (to < 0) to = 0;
+    if (to == had) return;
+    if (p->sk_t) g80_timer_cancel(p->a, p->sk_t);
+    p->sk_to = to; p->sk_i = p->ps.i; p->sk_gen = p->gen; p->sk_ack = 0;
+    /* the song that plays must not end while another place in it is chosen */
+    if (now || (playing(p) && song_len(p) - pos_player(p) < 2)) { p->sk_t = 0; seek_send(p); }
+    else p->sk_t = g80_timer_add(p->a, SK_WAIT, 0, 0, seek_due, p);
+    g80_redraw(p->a);
+}
+
+static void seek_turn(app *p, int n)            /* 5 s a click; a fast turn goes over to 10, then to 20 */
+{
+    int d = n < 0 ? -1 : 1, by = 0;
+    uint64_t t = g80_now_ms(p->a);
+    if (d != p->sk_dir || t - p->sk_click > SK_FAST) p->sk_run = 0;
+    p->sk_dir = d; p->sk_click = t;
+    for (n = abs(n); n > 0; n--) { p->sk_run++; by += p->sk_run <= 4 ? 5 : p->sk_run <= 12 ? 10 : 20; }
+    seek_to(p, pos_now(p) + d * by, 0);
+}
+
+static void seek_begin(app *p)
+{
+    if (!sr_up(p->link)) { bubble(p, "The player is not ready yet. Try again in a moment.", 3500); return; }
+    if (p->ps.i < 0) return;
+    if (song_len(p) <= 0) { bubble(p, "The length of this song is not known yet. Press play first.", 3500); return; }
+    p->sk_on = 1; p->sk_run = 0;
+    g80_redraw(p->a);
+}
+
+/* keep: a place that was chosen and not sent yet still counts (BACK, another screen); else it is forgotten (another song) */
+static void seek_end(app *p, int keep)
+{
+    if (p->sk_t && keep) seek_send(p);
+    else if (p->sk_t) { g80_timer_cancel(p->a, p->sk_t); p->sk_t = 0; p->sk_to = -1; }
+    if (p->sk_on) { p->sk_on = 0; g80_redraw(p->a); }
+}
+
+static void seek_news(app *p, const sr_status *old)     /* the player has spoken: does the dial still wind that song? */
+{
+    uint64_t t = g80_now_ms(p->a);
+    if (!sr_up(p->link) || old->i != p->ps.i ||
+        (strcmp(old->state, "stop") && !strcmp(p->ps.state, "stop") && (!strcmp(old->state, "play") || p->ps.note[0] != '-'))) {
+        int was = p->sk_on;
+        seek_end(p, 0);
+        if (was) tell(p);
+    }
+    if (p->sk_to < 0 || p->sk_t) return;
+    if (!p->sk_ack && (p->ps.seek == p->sk_id || t - p->sk_sent > 2000)) p->sk_ack = t;
+    if (p->sk_ack && pos_now(p) != p->sk_to) p->sk_to = -1;
 }
 
 static void stop_glide(app *p) { if (p->glide_t) g80_timer_cancel(p->a, p->glide_t); p->glide_t = 0; }
@@ -1376,6 +1490,7 @@ static void queue_sel(app *p)
 static void go(app *p, int type, int arg, int sel)
 {
     stop_glide(p);
+    seek_end(p, 1);
     if (p->depth < 7) p->depth++;
     screen *s = top(p);
     s->type = type; s->arg = arg; s->sel = sel; s->scroll = 0;
@@ -1387,6 +1502,7 @@ static void go_now(app *p) { if (top(p)->type != S_NOW) go(p, S_NOW, 0, B_PLAY);
 static void leave(app *p)
 {
     stop_glide(p);
+    seek_end(p, 1);
     if (top(p)->type == S_FLOW) flow_report(p);
     p->qu_zone = 0;
     if (p->depth) { p->depth--; if (!p->depth) main_menu(p); queue_sel(p); g80_redraw(p->a); }
@@ -1682,6 +1798,7 @@ static void menu_open(app *p, int on)
 {
     if (on && top(p)->type == S_CHECK) return;
     stop_glide(p);
+    seek_end(p, 1);
     p->menu = on; p->menu_sel = 0; p->press = 0;
     menu_items(p);
     if (on) sr_send(p->link, "car\tready");         /* the way to the car's Sound screen takes a second to open */
@@ -1727,7 +1844,7 @@ static void restore(app *p)             /* after main_menu(); another library th
             continue;
         }
         int n = s->type == S_NOW ? B_N : s->type == S_FLOW ? al : count(p, s);
-        if (s->sel < 0 || s->sel >= n) s->sel = 0;
+        if (s->sel < (s->type == S_NOW ? B_BAR : 0) || s->sel >= n) s->sel = 0;
         if (s->type == S_FLOW) p->flow = s->sel;
     }
     memcpy(p->st, st, sizeof st);
@@ -1820,7 +1937,7 @@ static void open_sel(app *p)
     case S_ARTIST: go(p, S_TRACKS, album_of_artist(p, s->arg, s->sel), 0); break;
     case S_TRACKS: if (active(p) && cur_song(p) == l->albums[s->arg].first + s->sel) go_now(p); else play_album(p, s->arg, s->sel, 0); break;
     case S_SONGS: if (active(p) && cur_song(p) == l->song_az[s->sel]) go_now(p); else play(p, l->song_az, l->nsongs, s->sel, 0, 0); break;
-    case S_NOW: now_press(p, s->sel); break;
+    case S_NOW: if (s->sel == B_BAR) seek_begin(p); else now_press(p, s->sel); break;
     case S_SETTINGS: if (s->sel < 2) { free(p->pend); p->pend = NULL; check_start(p, s->sel, R_FLAG); } break;
     case S_QUEUE: if (p->qu_zone) queue_press(p, p->qu_sel); else { p->qu_zone = 1; p->qu_sel = Q_PLAY; } break;
     case S_CHECK: check_press(p, s->sel); break;
@@ -1878,8 +1995,10 @@ static void poll_link(g80_app *a, void *ud)
     flow_feed(p);
     if ((old.i < 0) != (p->ps.i < 0)) main_menu(p);
     if (s0 != cur_song(p)) tell(p);
+    if (ch) p->ps_at = g80_now_ms(a);
+    if (p->ps.dur > 0 && strcmp(p->ps.state, "check") && cur_song(p) >= 0) { p->len_of = cur_song(p); p->len = p->ps.dur; }
+    seek_news(p, &old);
     if (ch) {
-        p->ps_at = g80_now_ms(a);
         if (strcmp(p->ps.note, p->last_note)) {
             static const char *const T[][2] = {
                 { "disc", "A disc is playing. Select the radio, then try again." },
@@ -1922,7 +2041,7 @@ static void move(app *p, int n)
     stop_glide(p);
     s->sel += n;
     if (s->sel >= c) s->sel = c - 1;
-    if (s->sel < 0) s->sel = 0;
+    if (s->sel < 0) s->sel = s->type == S_NOW && s->sel <= B_BAR ? B_BAR : 0;
     if (s->type == S_FLOW) flow_go(p); else if (s->type != S_NOW && s->type != S_CHECK) show_sel(p);
     if (s->type == S_QUEUE) p->up_id = p->nup ? p->up[s->sel] : -1;
     g80_redraw(p->a);
@@ -1948,6 +2067,14 @@ static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
         else if (k == G80_KEY_PUSH) menu_press(p, p->menu_sel);
         else if (d) { p->menu_sel += d; if (p->menu_sel < 0) p->menu_sel = 0; menu_items(p); }
         g80_redraw(a);
+        tell(p);
+        return;
+    }
+    if (p->sk_on) {                                              /* up and down: too easy to do by accident here */
+        if (k == G80_KEY_JOG && n) seek_turn(p, n);
+        else if (k == G80_KEY_PUSH) { if (p->sk_t) seek_send(p); now_press(p, B_PLAY); }
+        else if (k == G80_KEY_BACK) seek_end(p, 1);
+        else if (k == G80_KEY_LEFT || k == G80_KEY_RIGHT) { seek_end(p, 0); now_press(p, k == G80_KEY_LEFT ? B_PREV : B_NEXT); }
         tell(p);
         return;
     }
@@ -2075,11 +2202,10 @@ static void on_tap(g80_app *a, int x, int y, void *ud)
     }
     if (s->type == S_NOW) {
         int b = now_hit(x, y);
-        if (b) { s->sel = b - 1; now_press(p, b - 1); }
-        else if (x >= NX - 20 && y > BAR_Y - 44 && y < BAR_Y + 66 && p->ps.dur > 0) {
-            double k = (x - NX - 7) / (double)(NW - 26);
-            sr_send(p->link, "seek\t%.1f", p->ps.dur * (k < 0 ? 0 : k > 1 ? 1 : k));
-        } else if (x < NX - 20 && cur_song(p) >= 0 && y > TOP) {
+        if (b) { seek_end(p, b - 1 != B_PREV && b - 1 != B_NEXT); s->sel = b - 1; now_press(p, b - 1); }
+        else if (x >= NX - 20 && y > BAR_Y - 44 && y < BAR_Y + 66 && p->ps.i >= 0 && song_len(p) > 0)
+            seek_to(p, song_len(p) * (x - NX - 7) / (NW - 26), 1);
+         else if (x < NX - 20 && cur_song(p) >= 0 && y > TOP) {
             const sr_song *g = &p->lib.songs[cur_song(p)];
             go(p, S_TRACKS, g->album, g->no - 1);
         }
@@ -2157,8 +2283,9 @@ static void load(app *p)
     free(t);
 }
 
-static void on_quit(g80_app *a, void *ud) { (void)a; save(ud); }
-static void on_bg(g80_app *a, void *ud) { (void)a; stop_glide(ud); save(ud); }
+/* What was asked of the player goes out now: in the background we are stopped (SIGSTOP), and it would arrive minutes later. */
+static void on_quit(g80_app *a, void *ud) { app *p = ud; (void)a; seek_end(p, 1); sr_flush(p->link); save(p); }
+static void on_bg(g80_app *a, void *ud) { app *p = ud; (void)a; stop_glide(p); seek_end(p, 1); sr_flush(p->link); save(p); }
 static void on_fg(g80_app *a, void *ud) { (void)ud; g80_redraw(a); }
 
 int main(int argc, char **argv)
@@ -2194,6 +2321,8 @@ int main(int argc, char **argv)
     strcpy(p->ps.state, "stop");
     p->ps.i = -1;
     p->fj.fd = -1;
+    p->sk_to = p->len_of = -1;
+    p->sk_id = (int)(time(NULL) & 0xffffff);                     /* the player may still name the last one of the screen before us */
     p->resume = 1;
     load(p);
     proven(p, 0);

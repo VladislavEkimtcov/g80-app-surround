@@ -8,6 +8,7 @@ typedef struct {
     int i, shuffle, repeat, qver, n;
     double pos, dur;
     char route[12], note[20];
+    int seek, held;             /* the number of the last seek it has done ("seek\tSECS\tENTRY\tNUMBER"); silent, for the car speaks */
 } sr_status;
 
 typedef struct sr_link sr_link;
@@ -24,5 +25,7 @@ void sr_link_free(sr_link *l);
 void sr_send(sr_link *l, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /* Reads what has come. now: ms. Returns 1 when st changed. Reconnects by itself. */
 int  sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud);
+/* Sends what is waiting, as far as it goes: before the app is stopped or ends. */
+void sr_flush(sr_link *l);
 int  sr_up(const sr_link *l);
 #endif

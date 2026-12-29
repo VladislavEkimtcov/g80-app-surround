@@ -104,7 +104,7 @@ static void fake_cmd(sr_link *l, char *s)
     else if (!strcmp(s, "toggle")) strcpy(f->state, strcmp(f->state, "play") ? "play" : "pause");
     else if (!strcmp(s, "next")) fake_go(l, l->at + 1);
     else if (!strcmp(s, "prev")) { if (f->pos < 4) fake_go(l, l->at - 1); f->pos = 0; }
-    else if (!strcmp(s, "seek") && a) f->pos = atof(a);
+    else if (!strcmp(s, "seek") && a) { char *b = strrchr(a, '\t'); f->pos = atof(a); if (b) f->seek = atoi(b + 1); }
     else if (!strcmp(s, "stop")) strcpy(f->state, "stop");
     else if (!strcmp(s, "shuffle") && a) f->shuffle = atoi(a);
     else if (!strcmp(s, "repeat") && a) f->repeat = atoi(a);
@@ -135,9 +135,9 @@ void sr_send(sr_link *l, const char *fmt, ...)
 
 static int parse(sr_status *st, char *s)
 {
-    char *f[11];
+    char *f[13];
     int n = 0;
-    for (char *t; n < 11 && (t = strsep(&s, "\t"));) f[n++] = t;
+    for (char *t; n < 13 && (t = strsep(&s, "\t"));) f[n++] = t;
     if (n < 11) return 0;
     snprintf(st->state, sizeof st->state, "%s", f[1]);
     st->i = atoi(f[2]); st->pos = atof(f[3]); st->dur = atof(f[4]);
@@ -145,7 +145,18 @@ static int parse(sr_status *st, char *s)
     snprintf(st->route, sizeof st->route, "%s", f[7]);
     snprintf(st->note, sizeof st->note, "%s", f[8]);
     st->qver = atoi(f[9]); st->n = atoi(f[10]);
+    st->seek = n > 11 ? atoi(f[11]) : 0; st->held = n > 12 && atoi(f[12]);
     return 1;
+}
+
+void sr_flush(sr_link *l)
+{
+    while (l->fd >= 0 && l->nout) {
+        ssize_t w = send(l->fd, l->out, l->nout, 0);
+        if (w < 0) { if (errno != EAGAIN && errno != EINTR) drop(l); return; }
+        l->nout -= (size_t)w;
+        memmove(l->out, l->out + w, l->nout);
+    }
 }
 
 int sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud)
@@ -209,11 +220,6 @@ int sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud)
         memmove(l->in, p, l->nin);
         if (l->nin == sizeof l->in - 1) l->nin = 0;
     }
-    while (l->nout) {
-        ssize_t w = send(l->fd, l->out, l->nout, 0);
-        if (w < 0) { if (errno != EAGAIN && errno != EINTR) drop(l); break; }
-        l->nout -= (size_t)w;
-        memmove(l->out, l->out + w, l->nout);
-    }
+    sr_flush(l);
     return ch;
 }
