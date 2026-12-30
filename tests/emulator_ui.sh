@@ -7,7 +7,7 @@ $G80_APP_DIR/bin/surround </dev/null >/tmp/sr2.err 2>&1 &
 u=$!
 sleep 6
 w=$(sed -n 's/.*X: window \(0x[0-9a-f]*\).*/\1/p' /tmp/srdata/app-surround.log)
-python /tmp/xtap.py $w 200 405 400 210 800 210 640 627
+python /tmp/xtap.py $w 200 501 400 210 800 210 640 627
 sleep 11
 python /tmp/xtap.py $w 640 383 640 627
 sleep 5
@@ -20,7 +20,7 @@ $G80_APP_DIR/bin/surround </dev/null >/tmp/sr3.err 2>&1 &
 u=$!
 sleep 6
 w=$(sed -n 's/.*X: window \(0x[0-9a-f]*\).*/\1/p' /tmp/srdata/app-surround.log | tail -1)
-python /tmp/xtap.py $w 200 405 400 210 800 210
+python /tmp/xtap.py $w 200 501 400 210 800 210
 sleep 3
 python /tmp/xtap.py $w
 grep 'proven by' /tmp/srdata/app-surround.log && grep -q '"ac3": 2' /tmp/srdata/surround.json && kill -0 $u && echo "ui proven"

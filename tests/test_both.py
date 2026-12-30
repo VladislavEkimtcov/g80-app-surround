@@ -106,7 +106,7 @@ class Both(unittest.TestCase):
         return f[1], int(f[2]), float(f[3])
 
     def test_winding(self):
-        self.key('jog 2', 'push', 'push')
+        self.key('jog 3', 'push', 'push')
         self.expect('tracks 0')
         self.key('push')
         self.expect('now One1 1')
@@ -174,7 +174,7 @@ class Both(unittest.TestCase):
         self.expect('now One3 -1')
 
     def test_queue(self):
-        self.key('jog 2', 'push', 'push')                        # Albums, the first album
+        self.key('jog 3', 'push', 'push')                        # Albums, the first album
         self.expect('tracks 0')
         self.key('push')                                         # One1 plays
         self.expect('now One1 1')

@@ -1,4 +1,4 @@
-/* surround.c: 5.1 albums from the card, in the manner of the iPod: a menu, Cover Flow, albums, artists, songs, Now
+/* surround.c: 5.1 albums from the card, in the manner of the iPod: a menu, the new albums, Cover Flow, albums, artists, songs, Now
  * Playing. The sound is made by the app's service (surroundd.py), so it goes on behind other apps.
  *
  *   jog dial: move; push: open / play; BACK: one level up; tilt left/right: previous / next song (SEEK: the service
@@ -44,8 +44,8 @@
 #define COL_SEL1 0x3f8ff0ffu
 #define COL_SEL2 0x1b5fc4ffu
 
-enum { S_MAIN, S_SEARCH, S_FLOW, S_ALBUMS, S_ARTISTS, S_ARTIST, S_TRACKS, S_SONGS, S_NOW, S_SETTINGS, S_QUEUE, S_CHECK };
-enum { M_SEARCH, M_NOW, M_FLOW, M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_QUEUE, M_N };       /* kept in surround.json: new ones at the end */
+enum { S_MAIN, S_SEARCH, S_FLOW, S_ALBUMS, S_ARTISTS, S_ARTIST, S_TRACKS, S_SONGS, S_NOW, S_SETTINGS, S_QUEUE, S_NEW, S_CHECK };
+enum { M_SEARCH, M_NOW, M_FLOW, M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_QUEUE, M_NEW, M_N };       /* kept in surround.json: new ones at the end */
 enum { R_NONE, R_FLAG, R_RAW, R_STEREO };
 #define MB_W 104                /* the menu button in the title bar */
 #define QB_W 132                /* the queue's button beside it */
@@ -417,6 +417,7 @@ static int count(const app *p, const screen *s)
     case S_MAIN: return p->main_n;
     case S_SEARCH: return p->sr_nres;
     case S_ALBUMS: return p->lib.nalbums;
+    case S_NEW: return p->lib.nnew;
     case S_ARTISTS: return p->lib.nartists;
     case S_ARTIST: return p->lib.artists[s->arg].n;
     case S_TRACKS: return p->lib.albums[s->arg].n;
@@ -445,6 +446,7 @@ static void main_menu(app *p)
     if (p->lib.nalbums) p->main_items[n++] = M_SEARCH;
     if (p->ps.i >= 0 || p->last_path[0]) p->main_items[n++] = M_NOW;
     if (p->nup) p->main_items[n++] = M_QUEUE;
+    if (p->lib.nnew) p->main_items[n++] = M_NEW;
     for (int i = M_FLOW; i <= M_SETTINGS; i++) if (p->lib.nalbums || i == M_SETTINGS) p->main_items[n++] = i;
     p->main_n = n;
     p->st[0].sel = 0;
@@ -471,6 +473,7 @@ static int songs_of(const app *p, const screen *s, int i, int *first)
         if (p->sr_hits[i].kind == SR_HIT_ALBUM) al = p->sr_hits[i].idx;
         break;
     case S_ALBUMS: al = l->by_title[i]; break;
+    case S_NEW: al = l->by_new[i]; break;
     case S_ARTIST: al = album_of_artist(p, s->arg, i); break;
     case S_FLOW: al = i; break;
     }
@@ -501,7 +504,7 @@ static void get_row(app *p, const screen *s, int i, row *r)
     r->sub = 1;
     switch (s->type) {
     case S_MAIN: {
-        static const char *const T[] = { "Search", "Now Playing", "Cover Flow", "Albums", "Artists", "Songs", "Shuffle Songs", "Settings", "Queue" };
+        static const char *const T[] = { "Search", "Now Playing", "Cover Flow", "Albums", "Artists", "Songs", "Shuffle Songs", "Settings", "Queue", "New" };
         snprintf(r->a, sizeof r->a, "%s", p->main_items[i] == M_NOW && p->ps.i < 0 ? "Continue" : T[p->main_items[i]]);
         break;
     }
@@ -527,12 +530,12 @@ static void get_row(app *p, const screen *s, int i, row *r)
         }
         break;
     }
-    case S_ALBUMS: case S_ARTIST: {
-        int al = s->type == S_ALBUMS ? l->by_title[i] : album_of_artist(p, s->arg, i);
+    case S_ALBUMS: case S_NEW: case S_ARTIST: {
+        int al = s->type == S_ALBUMS ? l->by_title[i] : s->type == S_NEW ? l->by_new[i] : album_of_artist(p, s->arg, i);
         const sr_album *a = &l->albums[al];
         r->art = al;
         snprintf(r->a, sizeof r->a, "%s", a->title);
-        if (s->type == S_ALBUMS) snprintf(r->b, sizeof r->b, "%s", a->artist);
+        if (s->type != S_ARTIST) snprintf(r->b, sizeof r->b, "%s", a->artist);
         else if (a->year) snprintf(r->b, sizeof r->b, "%d", a->year);
         else snprintf(r->b, sizeof r->b, "%d songs", a->n);
         r->now = cs >= 0 && l->songs[cs].album == al;
@@ -1351,6 +1354,7 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
     case S_SEARCH: draw_search(p, cr); break;
     case S_FLOW: draw_flow(p, cr); top_bar(p, cr, "Cover Flow"); break;
     case S_ALBUMS: draw_list(p, cr); top_bar(p, cr, "Albums"); break;
+    case S_NEW: draw_list(p, cr); top_bar(p, cr, "New"); break;
     case S_ARTISTS: draw_list(p, cr); top_bar(p, cr, "Artists"); break;
     case S_ARTIST: draw_list(p, cr); top_bar(p, cr, p->lib.artists[s->arg].name); break;
     case S_SONGS: draw_list(p, cr); top_bar(p, cr, "Songs"); break;
@@ -1388,7 +1392,7 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
 static void tell(app *p)
 {
     char t[200];
-    static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "queue", "check" };
+    static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "queue", "new", "check" };
     int s = cur_song(p);
     if (p->sk_on && g80_headless(p->a)) { snprintf(t, sizeof t, "now %.150s seek", s >= 0 ? p->lib.songs[s].title : "-"); g80_set_title(p->a, t); return; }
     if (p->menu && g80_headless(p->a)) { snprintf(t, sizeof t, "menu %d of %d", p->menu_sel, p->menu_n); g80_set_title(p->a, t); return; }
@@ -1910,6 +1914,7 @@ static void open_sel(app *p)
             break;
         case M_FLOW: { int c = cur_song(p); go(p, S_FLOW, 0, c >= 0 ? l->songs[c].album : 0); break; }
         case M_ALBUMS: go(p, S_ALBUMS, 0, 0); break;
+        case M_NEW: go(p, S_NEW, 0, 0); break;
         case M_ARTISTS: go(p, S_ARTISTS, 0, 0); break;
         case M_SONGS: go(p, S_SONGS, 0, 0); break;
         case M_SHUFFLE: if (l->nsongs) play(p, l->song_az, l->nsongs, (int)(g80_now_ms(p->a) * 7919u % (unsigned)l->nsongs), 1, 0); break;
@@ -1933,6 +1938,7 @@ static void open_sel(app *p)
     }
     case S_FLOW: go(p, S_TRACKS, s->sel, 0); break;
     case S_ALBUMS: go(p, S_TRACKS, l->by_title[s->sel], 0); break;
+    case S_NEW: go(p, S_TRACKS, l->by_new[s->sel], 0); break;
     case S_ARTISTS: if (l->artists[s->sel].n == 1) go(p, S_TRACKS, album_of_artist(p, s->sel, 0), 0); else go(p, S_ARTIST, s->sel, 0); break;
     case S_ARTIST: go(p, S_TRACKS, album_of_artist(p, s->arg, s->sel), 0); break;
     case S_TRACKS: if (active(p) && cur_song(p) == l->albums[s->arg].first + s->sel) go_now(p); else play_album(p, s->arg, s->sel, 0); break;

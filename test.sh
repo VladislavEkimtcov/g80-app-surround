@@ -31,6 +31,7 @@ parked 0
 wait 300
 shot 01_main
 key down press
+key down press
 key push press
 wait 1500
 shot 02_flow
@@ -69,7 +70,7 @@ grep -q '"ac3": 3' "$T/data/surround.json" || fail "the stereo answer is not kep
 rm -rf "$T/data"
 run b <<'S'
 parked 1
-key jog press 2
+key jog press 3
 key push press
 wait 500
 shot 10_albums
@@ -130,7 +131,7 @@ tail -1 "$T/run/b/proto.txt" | grep -q '^back-unhandled' || fail "BACK must end 
 echo "== the bubble: above the controls, gone with the next touch, which still works"
 G80_SURROUND_SAY=other run n <<'S'
 parked 1
-key jog press 2
+key jog press 3
 key push press
 key push press
 key push press
@@ -149,7 +150,7 @@ S
 echo "== the dial on the time bar: a ring, then winding; the shown place follows at once"
 run t <<'S'
 parked 1
-key jog press 2
+key jog press 3
 key push press
 key push press
 key push press
@@ -217,7 +218,7 @@ printf 'ref=all\nac3_flag=noise\nac3_raw=each (car switched to 0x11)\ndts_flag=n
 export G80_SURROUND_X29="$T/x29/*/routes.txt"
 run d <<'S'
 parked 1
-key jog press 2
+key jog press 3
 key push press
 key push press
 key push press
@@ -350,7 +351,7 @@ key push press
 expect-title menu 2 of 4
 key menu press
 expect-title main 0
-key jog press 1
+key jog press 2
 key push press
 expect-title flow 0
 wait 200
@@ -387,7 +388,7 @@ echo "== Minimize: the screen closes, the next start goes back to where it was, 
 run w <<'S'
 parked 1
 wait 200
-key jog press 2
+key jog press 3
 key push press
 key jog press 3
 key push press
@@ -408,8 +409,8 @@ expect-title tracks 0
 key back press
 expect-title flow 3
 key back press
-expect-title main 2
-key jog press -2
+expect-title main 3
+key jog press -3
 key push press
 tap 641 233
 wait 200
@@ -439,7 +440,7 @@ echo "== the queue: + beside a song, the title bar's button, the buttons, the di
 L="$T/lib"; rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
 run q <<'S'
 parked 1
-key jog press 2
+key jog press 3
 key push press
 key jog press 1
 key push press
@@ -508,7 +509,7 @@ key back press
 S
 run r <<'S'
 parked 1
-key jog press 2
+key jog press 3
 key push press
 key jog press 1
 key menu press
@@ -532,7 +533,7 @@ S
 echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
 run u <<'S'
 parked 1
-key jog press 4
+key jog press 5
 key push press
 key jog press 3
 key right press
@@ -561,10 +562,10 @@ expect-title queue 1 0
 key back press
 key back press
 key back press
-expect-title Song 1.02 6
+expect-title Song 1.02 7
 wait 100
 shot 60_main_with_queue
-key jog press -4
+key jog press -5
 key push press
 expect-title queue 1 0
 key back press
@@ -586,6 +587,53 @@ echo x > "$A/Nobody - Test/07 D?j? Vu (ft. ?ngstr?m).ac3"; echo x > "$A/Zo? - Te
 printf '{"artist":"Nobody","album":"Test","tracks":[{"title":"Déjà Vu (ft. Ångström)","file":"07 Déjà Vu (ft. Ångström).ac3","secs":300}]}' > "$A/Nobody - Test/album.json"
 mkdir -p "$A/No List"; echo x > "$A/No List/02 Caf? del Mar.ac3"
 "$B/t_search" "$A" --paths > "$T/accents.txt" || fail "a song with an accent has no file: $(cat "$T/accents.txt")"
+echo "== New: the albums put on the card last, newest first; what is older than 60 days beside the newest, or not among the last 20, is not there"
+N="$T/new"; mkdir -p "$N"
+fresh() { mkdir -p "$N/$1"; echo x > "$N/$1/01 a.ac3"; touch -t "$2" "$N/$1"; }        # on the Mac a folder is as old as it says
+fresh "A - Newest" 201903100000; fresh "B - Too old" 201901080000; fresh "C - Just in time" 201901100000; fresh "D - Second" 201903090000
+touch "$N/D - Second/01 a.ac3"; touch "$N/B - Too old"                                 # a new flow.bin makes no album new
+"$B/t_search" "$N" --new > "$T/new.txt"; printf 'Newest\nSecond\nJust in time\n' | diff - "$T/new.txt" || fail "New: which albums, in which order"
+rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+L="$N"; run e <<'S'
+parked 1
+key jog press 1
+wait 100
+shot 70_main_new
+key push press
+expect-title new 0
+key jog press 9
+expect-title new 2
+wait 200
+shot 71_new
+key jog press -1
+key push press
+expect-title tracks 0
+key push press
+expect-title now a 1
+key back press
+key back press
+expect-title a 1
+wait 100
+shot 72_new_playing
+key back press
+key jog press -9
+key jog press 2
+key push press
+key jog press 1
+key menu press
+key push press
+S
+run f <<'S'
+parked 1
+wait 200
+key jog press 1
+expect-title new 2
+key back press
+expect-title main 2
+key back press
+S
+for i in $(seq 10 40); do fresh "E - Later $i" "2019031100$i"; done
+"$B/t_search" "$N" --new > "$T/new.txt"; [ "$(wc -l < "$T/new.txt" | tr -d ' ') $(head -1 "$T/new.txt") $(tail -1 "$T/new.txt")" = "20 Later 40 Later 21" ] || fail "New: the last 20: $(cat "$T/new.txt")"
 echo "== no music"
 L="$T/none"; run c <<'S'
 parked 1

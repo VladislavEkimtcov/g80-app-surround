@@ -66,7 +66,7 @@ menu() {
     gx "grep -a ' popup [0-9]' $LL | tail -1" | grep -q 'popup 26 shown' && key ccp_push 2
     open_tile surround 'ready surround after' && ok "Surround opens" || bad "it did not open: $(gx "tail -5 $LL")"
     sleep 3; shot 2_main
-    jog 1; key ccp_push 3; shot 3_flow                               # Search, Cover Flow, Albums ...
+    jog 2; key ccp_push 3; shot 3_flow                               # Search, New, Cover Flow, Albums ...
     jog 4 2; jog -3 2; jog 6 2; jog -7 2; jog 1 2; shot 4_flow; key ccp_back 1
     gx "grep -h 'cover flow:' $DOC/app-surround.log | tail -1" | tee "$EV/flow.txt"; grep -q 'cover flow' "$EV/flow.txt" && ok "Cover Flow measured" || bad "no Cover Flow report"
     jog 1; key ccp_push 2; key ccp_push 2; key ccp_push 4
@@ -243,7 +243,7 @@ queue() {
     echo "== the queue"
     plays 1 || { now_playing; plays 4 || key ccp_push 2; plays 20; } || { bad "no music: $(gx "tail -5 $E")"; return; }
     apps; close_surround; qs_push; qs qclear >/dev/null; now_playing || { bad "Surround does not open: $(gx "tail -5 $LL")"; return; }
-    key ccp_back 1.5; row 3; row 0; shot 17_album; row 0 800 3               # Search, Now Playing, Cover Flow, Albums; the first; its first song
+    key ccp_back 1.5; row 4; row 0; shot 17_album; row 0 800 3               # Search, Now Playing, New, Cover Flow, Albums; the first; its first song
     queue_is "an album plays, nothing is queued" 'play | Song 0.1 | '
     key ccp_back 1.5; tap 1225 405; sleep 1; tap 1225 501; queue_is "+ beside two songs" 'play | Song 0.1 | Song 0.3, Song 0.4'
     sleep 1; shot 18_added                                                  # two ticks, and 2 in the title bar
@@ -263,7 +263,7 @@ queue() {
     apps; open_tile surround 'ready surround after' && ok "Surround opens again" || bad "it did not open: $(gx "tail -5 $LL")"; sleep 2; jog -9
     shot 23_main_again                                                      # Search, Now Playing, Queue ...; 1 in the title bar
     row 2; shot 24_queue_again; row 0; key ccp_push 1; jog 1; key ccp_push 1; queue_is "the new screen has it: Remove with the dial" 'play | Song 0.4 | '
-    key ccp_back 1.5; row 3; row 1; tap 1225 213; sleep 1; tap 1225 309; queue_is "two songs of the second album" 'play | Song 0.4 | Song 1.1, Song 1.2'
+    key ccp_back 1.5; row 4; row 1; tap 1225 213; sleep 1; tap 1225 309; queue_is "two songs of the second album" 'play | Song 0.4 | Song 1.1, Song 1.2'
     row 3 800 3; queue_is "its fourth song plays, the queue stays" 'play | Song 1.4 | Song 1.1, Song 1.2'
     qs seek_80 >/dev/null; queue_is "the song ends: the queue's first" 'play | Song 1.1 | Song 1.2' 40; sleep 3
     l0=$(lines $LL); gx 'kill -9 $(pgrep -f surroundd.py | head -1)'

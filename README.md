@@ -1,6 +1,6 @@
 # Surround
 
-5.1 albums from the SD card or a USB stick on the Genesis G80's own surround system: menu, Cover Flow, albums, artists,
+5.1 albums from the SD card or a USB stick on the Genesis G80's own surround system: menu, the new albums, Cover Flow, albums, artists,
 songs, Now Playing. The music goes on behind other apps (CarPlay): the player is the app's service.
 
 Free, MIT. Not connected with Genesis, Hyundai, Harman, Dolby, DTS or Apple.
@@ -25,6 +25,8 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 - **Moving within a song:** in Now Playing, turn the dial left past "previous" onto the time bar and push. Now turning moves the position: 5 seconds a
   click, more when you spin it fast. Push is play or pause, BACK ends it. If the music plays, it goes on from the new place; if it is paused, it stays
   paused. It stops 3 seconds before the end, so turning never skips to the next song. A touch on the bar works, too.
+- **New** (main menu): the albums you put on the card last, newest first, 20 at most. An album leaves the list when 20 newer ones are there, or when the
+  newest is more than 60 days younger; playing it, however often, changes nothing. What counts is when its folder was made on the card.
 - **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
 - **Queue:** touch **+** beside a song (in an album, Songs or Search) or **Add Album** under a cover; with the dial, tilt right on a song, or MENU, "Add to
   Queue" for whatever is selected. Queued songs play after the current one, then the album goes on. The tick takes a song out again. The button in the

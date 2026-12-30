@@ -4,7 +4,7 @@
 #define SR_LIB_H
 
 typedef struct { char *title, *path; double secs; int album, no; } sr_song;
-typedef struct { char *dir, *title, *artist, *genre; int year, first, n, by; } sr_album; /* by: index into artists */
+typedef struct { char *dir, *title, *artist, *genre; int year, first, n, by; long long added; } sr_album; /* by: index into artists; added: when its folder was put on the card */
 typedef struct { char *name; int n; } sr_artist;
 
 typedef struct {
@@ -12,8 +12,12 @@ typedef struct {
     sr_song *songs; int nsongs;        /* in album order */
     sr_artist *artists; int nartists;
     int *by_title;                     /* albums by title */
+    int *by_new; int nnew;             /* the new albums, newest first: SR_NEW_MAX at most, none SR_NEW_DAYS older than the newest */
     int *song_az;                      /* songs by title */
 } sr_lib;
+
+#define SR_NEW_MAX 20
+#define SR_NEW_DAYS 60
 
 typedef struct { int kind, idx, score; } sr_hit;
 enum { SR_HIT_ARTIST = 0, SR_HIT_ALBUM = 1, SR_HIT_SONG = 2 };

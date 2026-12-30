@@ -1,6 +1,7 @@
 /* t_search.c: the search of sr_lib.c.  t_search ROOT        the checks (a library made by test.sh)
  *                                      t_search ROOT QUERY  the first hits, to look at a real library
- *                                      t_search ROOT --paths  every song: its path must open (exit 1 = one does not) */
+ *                                      t_search ROOT --paths  every song: its path must open (exit 1 = one does not)
+ *                                      t_search ROOT --new  the new albums, newest first */
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -26,6 +27,10 @@ int main(int c, char **v)
         }
         printf("%d songs, %d missing\n", l.nsongs, bad);
         return bad || !l.nsongs;
+    }
+    if (c > 2 && !strcmp(v[2], "--new")) {
+        for (int i = 0; i < l.nnew; i++) puts(l.albums[l.by_new[i]].title);
+        return 0;
     }
     if (c > 2) {
         int n = sr_lib_search(&l, v[2], h, 4000);

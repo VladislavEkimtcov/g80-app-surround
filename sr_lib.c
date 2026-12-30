@@ -47,6 +47,11 @@ static int cmp_title(const void *a, const void *b)
     int c = strcasecmp(key(x->title), key(y->title));
     return c ? c : *(const int *)a - *(const int *)b;
 }
+static int cmp_new(const void *a, const void *b)
+{
+    const sr_album *x = &S->albums[*(const int *)a], *y = &S->albums[*(const int *)b];
+    return x->added != y->added ? x->added < y->added ? 1 : -1 : *(const int *)a - *(const int *)b;
+}
 static int cmp_song(const void *a, const void *b)
 {
     const sr_song *x = &S->songs[*(const int *)a], *y = &S->songs[*(const int *)b];
@@ -150,6 +155,18 @@ static int load_album(raw_album *r, const char *dir, const char *folder)
     return r->a.n;
 }
 
+/* When the folder came to the card. On FAT the kernel gives the time it was made as st_ctime (seen on the unit's 2.6.37), and it stays when a computer puts
+ * a new flow.bin in (Linux alone moves it); st_mtime need not. A folder without that time (1980) has only st_mtime. */
+static long long added(const struct stat *st)
+{
+#ifdef __APPLE__
+    long long t = st->st_birthtime;
+#else
+    long long t = st->st_ctime;
+#endif
+    return t < 347155200 ? (long long)st->st_mtime : t;         /* 1981 */
+}
+
 static void free_raw(raw_album *r)
 {
     for (int i = 0; i < r->a.n; i++) { free(r->s[i].title); free(r->s[i].path); }
@@ -178,7 +195,7 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
                 raw_album *m = realloc(raw, sizeof *m * (size_t)(n + 1));
                 if (m) {
                     raw = m;
-                    if (load_album(&raw[n], p, e->d_name)) total += raw[n++].a.n;
+                    if (load_album(&raw[n], p, e->d_name)) { raw[n].a.added = added(&st); total += raw[n++].a.n; }
                     else free_raw(&raw[n]);
                 }
             }
@@ -191,6 +208,7 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
     l->songs = calloc((size_t)total + 1, sizeof *l->songs);
     l->artists = calloc((size_t)n + 1, sizeof *l->artists);
     l->by_title = calloc((size_t)n + 1, sizeof(int));
+    l->by_new = calloc((size_t)n + 1, sizeof(int));
     l->song_az = calloc((size_t)total + 1, sizeof(int));
     for (int i = 0; i < n; i++) {
         sr_album *a = &l->albums[i];
@@ -201,7 +219,7 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
         if (!l->nartists || strcasecmp(l->artists[l->nartists - 1].name, a->artist)) l->artists[l->nartists++].name = a->artist;
         a->by = l->nartists - 1;
         l->artists[a->by].n++;
-        l->by_title[i] = i;
+        l->by_title[i] = l->by_new[i] = i;
     }
     l->nalbums = n;
     free(raw);
@@ -209,13 +227,16 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
     S = l;
     qsort(l->by_title, (size_t)n, sizeof(int), cmp_title);
     qsort(l->song_az, (size_t)l->nsongs, sizeof(int), cmp_song);
+    /* old is what is old beside the newest album, not beside the clock: the unit's can be years off */
+    qsort(l->by_new, (size_t)n, sizeof(int), cmp_new);
+    while (l->nnew < n && l->nnew < SR_NEW_MAX && l->albums[l->by_new[0]].added - l->albums[l->by_new[l->nnew]].added <= SR_NEW_DAYS * 86400LL) l->nnew++;
 }
 
 void sr_lib_free(sr_lib *l)
 {
     for (int i = 0; i < l->nsongs; i++) { free(l->songs[i].title); free(l->songs[i].path); }
     for (int i = 0; i < l->nalbums; i++) { free(l->albums[i].dir); free(l->albums[i].title); free(l->albums[i].artist); free(l->albums[i].genre); }
-    free(l->albums); free(l->songs); free(l->artists); free(l->by_title); free(l->song_az);
+    free(l->albums); free(l->songs); free(l->artists); free(l->by_title); free(l->by_new); free(l->song_az);
     memset(l, 0, sizeof *l);
 }
 
