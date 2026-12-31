@@ -24,12 +24,16 @@ build_target() {
     # shellcheck disable=SC2046
     xlink "$out/bin/$APP.tmp" "${objs[@]}" "$("$SDK/flags.sh" target-lib)" -- $("$SDK/flags.sh" target-xlibs) Xext
     mv -f "$out/bin/$APP.tmp" "$out/bin/$APP"
+    xcc -c "$D/sr_store.c" $("$SDK/flags.sh" target-cflags) -o "$out/obj/sr_store.o"
+    # shellcheck disable=SC2046
+    xlink "$out/bin/$APP-store.tmp" "$out/obj/sr_store.o" "$("$SDK/flags.sh" target-lib)" -- $("$SDK/flags.sh" target-xlibs)
+    mv -f "$out/bin/$APP-store.tmp" "$out/bin/$APP-store"
     rm -rf "$out/obj"
     cp "$D/app.json" "$out/app.json"
     cp "$D"/data/{icon.png,check.ac3,check.dts,silence.ac3,silence.dts} "$out/data/"
-    python3 "$G80_PLATFORM/sdk/python/g80guide/py26_lint.py" "$D/surroundd.py" "$D/sr_keep.py" "$D/sr_car.py" "$D"/vendor/*.py | tail -1 | grep -q PASS || { echo "py26_lint failed" >&2; exit 1; }
+    python3 "$G80_PLATFORM/sdk/python/g80guide/py26_lint.py" "$D/surroundd.py" "$D/sr_keep.py" "$D/sr_car.py" "$D/sr_store.py" "$D"/vendor/*.py | tail -1 | grep -q PASS || { echo "py26_lint failed" >&2; exit 1; }
     mkdir -p "$out/lib/vendor"
-    cp "$D/surroundd.py" "$D/sr_keep.py" "$D/sr_car.py" "$out/lib/"; cp "$D"/vendor/*.py "$out/lib/vendor/"
+    cp "$D/surroundd.py" "$D/sr_keep.py" "$D/sr_car.py" "$D/sr_store.py" "$out/lib/"; cp "$D"/vendor/*.py "$out/lib/vendor/"
     cp "$D/surround_service.sh" "$out/bin/surround-service"; chmod 755 "$out/bin/surround-service"
     echo "NEEDED: $(elf_needed "$out/bin/$APP" | tr '\n' ' ')"
     echo "target: $out/bin/$APP ($(wc -c < "$out/bin/$APP") bytes)"
@@ -43,6 +47,8 @@ build_host() {
     # shellcheck disable=SC2046
     hcc -I"$D" -o "$out/$APP" "${srcs[@]}" \
         $("$SDK/flags.sh" host-cflags) $("$SDK/flags.sh" host-libs)
+    # shellcheck disable=SC2046
+    hcc -I"$D" -o "$out/$APP-store" "$D/sr_store.c" $("$SDK/flags.sh" host-cflags) $("$SDK/flags.sh" host-libs)
     echo "host: $out/$APP"
 }
 

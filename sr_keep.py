@@ -27,11 +27,11 @@ SLOT = 512
 
 
 def _b(s):
-    return s if isinstance(s, bytes) else s.encode('utf-8')
+    return s if isinstance(s, bytes) else s.encode('utf-8', 'surrogateescape')          # a file's name need not be UTF-8
 
 
 def _s(b):
-    return b if str is bytes else b.decode('utf-8', 'replace')
+    return b if str is bytes else b.decode('utf-8', 'surrogateescape')
 
 
 def _crc(b):

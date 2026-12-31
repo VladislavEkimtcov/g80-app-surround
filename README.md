@@ -19,8 +19,8 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 ## In the app
 
 - **Resume Playback** (on by default): when the car starts, the music goes on where it was, unless you had stopped it or chosen another source.
-- **Side menu** (MENU, or the three lines at the top right): Minimize, the car's own Sound Settings, Add to Queue, More Like This, shuffle, repeat, Stop
-  Music; Autoplay, Resume Playback and the sound check while there is room, and always in Settings.
+- **Side menu** (MENU, or the three lines at the top right): Minimize, the car's own Sound Settings, Add to Queue, More Like This, Store in Jukebox,
+  shuffle, repeat, Stop Music; Autoplay, Resume Playback and the sound check while there is room, and always in Settings.
 - **SEEK**, on the wheel or the panel, is the next or previous song whatever is on the screen, also behind CarPlay or the car's own map (launcher 1.13.0
   or later; with an older one the button stays the car's). While the car's own source plays, SEEK is the car's.
 - **Moving within a song:** in Now Playing, turn the dial left past "previous" onto the time bar and push. Now turning moves the position: 5 seconds a
@@ -38,6 +38,11 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
   *5.1 Showcase*, *Deep Groove*, *Heavy & Dark*, *Chill & Warm*, *Space & Trippy*, *Epic & Dramatic*. **Play Mix** plays songs of the shown albums: no
   intros and interludes, not the same artist or album close together. All of it is worked out in the car, from the tags on the card; nothing is sent
   anywhere.
+- **Store in Jukebox** (side menu, for the selected album): copies it to the car's internal disk, so it also plays when a smaller card, or one without
+  it, is in the slot. Surround itself must be on that card. The copy runs behind the music, one album at a time, slower while music plays; close the
+  screen if you like. **Remove from Jukebox** takes it out again and asks twice if the album is not on this card. Settings, **Jukebox** lists what is
+  there and the room left; 2 GB always stay free. The car's own *Format Jukebox* and *Factory Reset* delete these albums, too. (New in 0.12.0; tested in
+  the emulator, not yet in a car.)
 - **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
 - **Queue:** touch **+** beside a song (in an album, Songs or Search) or **Add Album** under a cover; with the dial, tilt right on a song, or MENU, "Add to
   Queue" for whatever is selected. Queued songs play after the current one, then the album goes on. The tick takes a song out again. The button in the
@@ -71,7 +76,8 @@ something in another app (`docs/SHARING_THE_CAR_DESIGN.md`). CarPlay asks, too, 
 "Enable audio relay" off, it uses the same output. `sr_suggest.c` compares the
 albums: tags weighted by how rare they are, related genres and moods, years, the neighbours' neighbours. The screen sends such songs to the player with each
 album, so the player needs nobody when the album is over. `sr_keep.py` keeps the list and the place on the card
-(with your queue; every 10 s, two records in turn, so a power cut loses nothing) and `sound_log.txt`: who had the sound when, and why it changed; `taste.0` and `taste.1`: what was listened to, for For You; `sr_car.py` opens the car's Sound screen and asks whether the car is on.
+(with your queue; every 10 s, two records in turn, so a power cut loses nothing) and `sound_log.txt`: who had the sound when, and why it changed; `taste.0` and `taste.1`: what was listened to, for For You; `sr_store.py` runs `surround-store` (`sr_store.c`), which copies albums
+to `/usr_data/g80/store/surround/` and removes them, with the platform's `g80_jukebox.h`; `sr_car.py` opens the car's Sound screen and asks whether the car is on.
 
 ## Build, test, release
 

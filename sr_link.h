@@ -19,8 +19,9 @@ typedef struct sr_link sr_link;
  * SR_SONG: entry i is the song s (a path)
  * SR_NEW:  the same, for a song the driver queued since
  * SR_UP:   the driver's queue, in its order: s = "I I ..."
- * SR_HEARD, SR_LATELY: what was listened to, for sr_taste_album() and sr_taste_songs() (i: how many songs in all) */
-enum { SR_LIST, SR_SONG, SR_NEW, SR_UP, SR_HEARD, SR_LATELY };
+ * SR_HEARD, SR_LATELY: what was listened to, for sr_taste_album() and sr_taste_songs() (i: how many songs in all)
+ * SR_JUKE, SR_WAITS, SR_THERE, SR_OVER: the Jukebox (surroundd.py: jb, jw, js, je): what is at work, the albums that wait, those in it, an end */
+enum { SR_LIST, SR_SONG, SR_NEW, SR_UP, SR_HEARD, SR_LATELY, SR_JUKE, SR_WAITS, SR_THERE, SR_OVER };
 typedef void (*sr_item_fn)(void *ud, int kind, int gen, int i, int n, const char *s);
 
 sr_link *sr_link_new(const char *path, int fake);

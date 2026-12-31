@@ -233,6 +233,11 @@ int sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud)
             else if (!strncmp(p, "h\t", 2)) item(ud, SR_HEARD, 0, 0, 0, p + 2);
             else if (!strncmp(p, "hs\t", 3)) { char *t = strchr(p + 3, '\t'); if (t) item(ud, SR_LATELY, 0, atoi(p + 3), 0, t + 1); }
             else if (!strncmp(p, "up\t", 3)) { char *t = strchr(p + 3, '\t'); if (t) item(ud, SR_UP, atoi(p + 3), 0, 0, t + 1); }
+            else if (p[0] == 'j' && p[1] && (!p[2] || p[2] == '\t')) {
+                static const char K[] = "bwse";
+                const char *k = strchr(K, p[1]);
+                if (k) item(ud, SR_JUKE + (int)(k - K), 0, 0, 0, p[2] ? p + 3 : p + 2);
+            }
             p = e + 1;
         }
         l->nin -= (size_t)(p - l->in);

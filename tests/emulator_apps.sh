@@ -2,7 +2,7 @@
 # Emulator E2E, the owner's way: the real launcher, the real UISM and AppSettings. Surround from its tile, Cover Flow's speed, the side menu's Sound
 # Settings and BACK, then the power goes while music plays: after the boot the song goes on by itself.
 #   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
-#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [wind] [autoplay] [cut]       pictures and logs: build/apps_e2e/
+#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [wind] [autoplay] [store] [cut]       pictures and logs: build/apps_e2e/
 # share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
 # seek (launcher 1.18.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front: with the setting
 # "SEEK controls app music" off (the car's) and on (ours). It leaves the setting on. Run it after menu or autoplay: it counts on songs in the order of their list, without a queue.
@@ -10,6 +10,8 @@
 # screen was closed, after the service died, at the end of a song, and with "cut" after the power went.
 # wind (0.8.0): the dial on Now Playing's time bar: on by 5 s a click, paused and playing, the start, the end, BACK.
 # autoplay (0.11.0): an album ends while Surround's screen is closed, and a song like it plays; "Play Similar Songs" from the menu keeps the song that is on.
+# store (0.12.0): an album into the car's Jukebox while music plays, off the card, played from there, and out again. After menu, and after queue:
+# it takes the second album off the card.
 # The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); P="${G80_PLATFORM:-$D/../g80-platform}"; export G80_INSTANCE=${G80_INSTANCE:-1}
@@ -55,8 +57,8 @@ menu() {
     echo '{"id":"speaker","name":"Speaker","version":1,"exec":"bin/app","protocol":"none","order":90,"service":{"exec":"bin/service"}}' > "$t/app.json"
     mcopy -o -i "$I" "$t/app.json" ::/g80apps/speaker/ && mcopy -o -i "$I" "$t/app" "$D/tests/speaker/service" "$D"/tests/speaker/{channel,old_snd}.py ::/g80apps/speaker/bin/ \
         && mcopy -o -i "$I" "$P/core/launcher/testapps/tsvc_say.py" ::/g80apps/speaker/bin/say.py || { bad "the speaker"; return; }
-    for f in surround; do mcopy -o -i "$I" "$D/build/surround/bin/$f" ::/g80apps/surround/bin/; done
-    mcopy -o -i "$I" "$D"/{surroundd,sr_keep,sr_car}.py ::/g80apps/surround/lib/; mcopy -o -i "$I" "$D"/vendor/*.py ::/g80apps/surround/lib/vendor/
+    for f in surround surround-store; do mcopy -o -i "$I" "$D/build/surround/bin/$f" ::/g80apps/surround/bin/; done
+    mcopy -o -i "$I" "$D"/{surroundd,sr_keep,sr_car,sr_store}.py ::/g80apps/surround/lib/; mcopy -o -i "$I" "$D"/vendor/*.py ::/g80apps/surround/lib/vendor/
     # CarPlay as it is in its repository now (its build.sh was run), when the installed one is older
     [ -d "$D/../g80-app-carplay/build/carplay/lib" ] && { mcopy -s -o -i "$I" "$D"/../g80-app-carplay/build/carplay/{bin,lib} ::/g80apps/carplay/ || { bad "CarPlay's files"; return; }; }
     mdir -i "$I" ::/Surround | tail -3; rm -rf "$t"
@@ -321,6 +323,34 @@ autoplay() {
     qs next >/dev/null; queue_is "then a similar one" 'play | Song 0.. | '
 }
 
+JB=/usr_data/g80/store/surround
+store() {
+    local a="Band 1 - Record 1" n t0
+    echo "== Store in Jukebox, while music plays"
+    gx "rm -rf '$JB/$a'"; apps; close_surround; qs_push; qs qclear >/dev/null; now_playing || { bad "Surround does not open: $(gx "tail -5 $LL")"; return; }
+    key ccp_back 1.5; row 4; row 1 800 2                             # Albums, the second one
+    key ccp_menu 1.5; jog 5; shot 34_store; t0=$SECONDS; key ccp_push 2; shot 35_storing
+    close_surround && ok "the screen is closed" || bad "it stays: $(gx "tail -4 $LL")"
+    until_guest 90 "[ -d '$JB/$a' ]" && ok "stored, $((SECONDS - t0)) s" || { bad "not stored: $(gx "ls -la $JB; tail -5 $E")"; return; }
+    n=$(gx "diff -r '/navi/Surround/$a' '$JB/$a' && ls '$JB/$a' | wc -l"); [ "$(echo "$n" | tr -dc 0-9a-zA-Z)" = 6 ] && ok "all 6 files are the same" || bad "$n"
+    gx "ls -ld '$JB/$a'" | tee "$EV/store.txt" | grep -q 'meego meego' && ok "it is meego's" || bad "$(cat "$EV/store.txt")"
+    gx "grep -c 'the player ended' $E" | grep -q '^0' && plays && ok "the music played on" || bad "$(gx "$SRC; tail -5 $E")"
+    echo "== the card has lost the album"
+    local I="$CARD@@1M" l0; l0=$(lines $LL); "$emu" sd eject >/dev/null 2>&1; sleep 5
+    MTOOLS_SKIP_CHECK=1 mdeltree -i "$I" "::/Surround/$a" || { bad "the card image"; return; }
+    "$emu" sd insert "$CARD" >/dev/null 2>&1; until_guest 40 "tail -n +$((l0 + 1)) $LL | grep -q 'scan:.*surround'"; sleep 4; key ccp_home 2
+    apps; open_tile surround 'ready surround after' || { bad "it did not open: $(gx "tail -5 $LL")"; return; }
+    sleep 3; jog -9 1.5; row 4; shot 36_albums; row 1 800 2; shot 37_page; key ccp_push 4; qs_push
+    queue_is "it plays from the Jukebox" 'play | Song 1.1 | ' 20; plays 20 && ok "and it is heard" || bad "no music: $(gx "tail -5 $E")"
+    gx "ls -l /proc/\$(pgrep -f surroundd.py | head -1)/fd" | grep -q "$JB" && ok "its file is open there" || echo "  (the player does not hold the file open)"
+    echo "== Remove from Jukebox: asked twice"
+    key ccp_back 1.5; key ccp_menu 1.5; jog 5; shot 38_remove; key ccp_push 0.7; shot 39_sure; gx "[ -d '$JB/$a' ] && echo there" | grep -q there && ok "still there after the first press" || bad "gone at once"
+    key ccp_push 2; until_guest 15 "[ ! -e '$JB/$a' ]" && ok "removed" || bad "still there: $(gx "ls -la $JB; tail -4 $E")"
+    until_guest 6 "python /tmp/qs.py | grep -q '^stop'" && ok "its music has stopped" || bad "$(qs)"
+    sleep 2; shot 40_removed; row 1; plays 20 && ok "Continue plays the last song that is still there" || bad "no music: $(gx "tail -5 $E")"
+    gx "ls -A $JB | wc -l" | grep -q '^0' && ok "nothing is left" || bad "$(gx "ls -la $JB")"
+}
+
 cut_power() {
     echo "== the power goes while music plays"
     sleep 12; gx "strings $DOC/resume.place" | cut -c1-60 | tee "$EV/place.txt"
@@ -336,5 +366,5 @@ cut_power() {
 "$emu" status | grep -q '^running' || { echo "the unit does not run" >&2; exit 2; }
 if ! curl -s -o /dev/null "$W/api/status"; then "$emu" web --port 8080 > "$EV/web.txt" 2>&1 & w=$!; trap 'pkill -P $w; kill $w' EXIT; sleep 3; fi
 [ $# -gt 0 ] || set -- menu share
-for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; wind) wind ;; autoplay) autoplay ;; cut) cut_power ;; esac; done
+for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; wind) wind ;; autoplay) autoplay ;; store) store ;; cut) cut_power ;; esac; done
 echo "RESULT $BAD failed"; [ $BAD = 0 ]

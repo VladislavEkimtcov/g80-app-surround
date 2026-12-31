@@ -33,10 +33,12 @@ going on after a start all work as for any song. A new album does not empty the 
 Commands (UI -> here)               add PATH TITLE ARTIST ALBUM | auto PATH TITLE ARTIST ALBUM (a suggested song) | clear [GEN [NAME]] | play I [SECS] | toggle | pause | resume | next |
     prev | seek SECS | stop | shuffle 0|1 | repeat 0|1|2 | routes ac3=R dts=R | check FMT ROUTE | list | autoresume 0|1 | car ready|sound (sr_car.py: the car's Sound screen)
     keep GEN NAME | auto ... | filled (a new list around the song that is on, which plays on: a mix like it) | autoplay 0|1 | never PATH 0|1 (its album)
+    store DIR NAME ADDED GENRE YEAR GENRES VIBES (the album folder DIR into the car's Jukebox: sr_store.py) | unstore NAME (out of it) | nostore NAME (not after all)
     queue PATH TITLE ARTIST ALBUM (at its end) | qmove I STEPS (-1: one place earlier) | qdrop I | qplay I (now) | qclear
 Lines (here -> UI)                  st STATE I POS DUR SHUFFLE REPEAT ROUTE NOTE QVER N SEEK HELD NEXT GEN | q QVER N GEN OWN BASE NAME | qi I PATH TITLE ARTIST ALBUM
     qn GEN I PATH (an entry the driver queued) | up GEN I I ... (the queue, in its order; sent when it changes)
     h HEARD PASSED LAST NEVER FOLDER | hs SEQ CRC ... (sr_keep.Taste: all of it after "list", then what changed)
+    jb store|drop|- NAME PERCENT FREE_MB | jw NAME ... (waiting for the Jukebox) | js NAME ... (the albums in it) | je store|drop NAME CODE (over: 0 or g80_jukebox.h)
 I is a place in the list and stays the same until the next "clear"; GEN says which list a line is about.
 STATE: stop, wait, play, pause, check.  Head unit Python 2.6; Python 3 for the tests.
 """
@@ -65,6 +67,7 @@ import cp_music  # noqa: E402
 import cp_snd  # noqa: E402
 import sr_car  # noqa: E402
 import sr_keep  # noqa: E402
+import sr_store  # noqa: E402
 
 SOCK = os.environ.get('G80_SURROUND_SOCK') or '/tmp/g80surround.sock'
 BYTES_PER_S = 192000                     # what S/PDIF carries: 48 kHz, two 16-bit words
@@ -76,6 +79,15 @@ DECODE = ('gst-launch-0.10 -q fdsrc fd=0 ! %s ! audioconvert ! '
           '3>&1 1>/dev/null 2>/dev/null | ')
 DECODER = {'ac3': 'ac3parse ! ffdec_ac3', 'dts': 'dcaparse ! ffdec_dca'}
 ROUTES = ('flag', 'raw', 'stereo')
+
+
+def text(b):
+    """A line of the UI. File names in it are the unit's bytes, not always UTF-8 ("Caf\xe9"): they must come through as they are."""
+    return b if str is bytes else b.decode('utf-8', 'surrogateescape')
+
+
+def data(s):
+    return s if isinstance(s, bytes) else s.encode('utf-8', 'surrogateescape')
 LATENCY = 0.35                           # aplay's buffer and the pipe: what is written but not heard yet
 AC3_KBPS = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640)
 
@@ -316,6 +328,7 @@ class Engine(object):
         self.own, self.gen = 0, 0        # so many entries are the list's; which list this is
         self.alb, self.name = 0, ''      # so many of them are the album's, the others are suggested; the name of a mix
         self.autoplay = True
+        self.where = lambda path: path   # by main(): the song's file, when it is not where the list says
         self.taste = sr_keep.Taste()     # main() gives the one of the card
         self.on, self.on_s, self.counted = None, 0.0, False      # the entry that was opened last, how much of it was heard, is it noted
         self.fill_at = -1e9
@@ -461,6 +474,10 @@ class Engine(object):
             self.lock.release()
         return []
 
+    def reading(self):
+        """Is music being read from the card? Somebody who copies from it takes his time then."""
+        return self.state in ('play', 'wait')
+
     def status(self):
         self.lock.acquire()
         try:
@@ -512,7 +529,7 @@ class Engine(object):
         self.auto_ask = self.auto_src = self.power = None
         self.by = 'auto'
         if go_on and k['state'] == 'play':
-            if os.path.exists(path):
+            if os.path.exists(self.where(path)):
                 self.auto = self.clock()
             else:
                 self.log('it is not on the card any more')
@@ -754,7 +771,7 @@ class Engine(object):
             return True
         if not 0 <= self.at < len(self.order):
             return False
-        path = self.queue[self.order[self.at]][0]
+        path = self.where(self.queue[self.order[self.at]][0])
         try:
             t = Track(path)
         except (BadFile, IOError, OSError):
@@ -907,6 +924,8 @@ class Engine(object):
                     return self.quiet[out.kind][1 if raw else 0]         # what comes next is on its way
                 if self.checking is not None or not self._ended():
                     self._stop(keep_note=True)
+            if out is self.out and self.state == 'play' and self.filling and self.clock() - self.fill_at < self.FILL_S:
+                return self.quiet[out.kind][1 if out.route == 'stereo' else 0]           # between "clear" and "play" there is no song
             return None
         finally:
             self.lock.release()
@@ -1290,13 +1309,14 @@ class Client(object):
         self.s, self.inp, self.outp = s, b'', b''
         self.asked, self.up = False, None                        # the queue: told after the list, and when it changed
         self.taste = -1                                          # what was listened to: this version was told
+        self.jb, self.ends = {}, 0                               # the Jukebox: the lines, and the number of the last end, it was told
 
 
 class Server(object):
     MAX_OUT = 2 * 1024 * 1024            # a UI that sleeps in the background (SIGSTOP) is dropped, and comes back
 
-    def __init__(self, engine, path=SOCK):
-        self.e, self.path = engine, path
+    def __init__(self, engine, path=SOCK, store=None):
+        self.e, self.path, self.store = engine, path, store
         try:
             os.unlink(path)
         except OSError:
@@ -1330,10 +1350,14 @@ class Server(object):
                     lines = (c.inp + d).split(b'\n')
                     c.inp = lines.pop()[-8192:]
                     for x in lines:
-                        x = x.decode('utf-8', 'replace')
+                        x = text(x)
                         if x == 'list':
-                            c.asked, c.up, c.taste = True, None, -1
-                        for y in self.e.command(x if str is not bytes else x.encode('utf-8')):
+                            c.asked, c.up, c.taste, c.jb = True, None, -1, {}
+                            c.ends = self.store.nends if self.store else 0
+                        f = x.split('\t')
+                        if self.store is not None and self.store.command(f[0], f[1:]):
+                            continue
+                        for y in self.e.command(x):
                             self._put(c, y)
                     self.last = None
                 if c.s in w:
@@ -1349,7 +1373,7 @@ class Server(object):
         return [x for x in extra if x in r]
 
     def _put(self, c, line):
-        c.outp += (line if isinstance(line, bytes) else line.encode('utf-8')) + b'\n'
+        c.outp += data(line) + b'\n'
 
     def tell(self):
         s, now = self.e.status(), time.time()
@@ -1368,6 +1392,19 @@ class Server(object):
                 lines, c.taste = self.e.taste.news(c.taste)
                 for y in lines:
                     self._put(c, y)
+        if self.store is None:
+            return
+        lines = self.store.lines()
+        for c in self.clients:
+            if c.asked and len(c.outp) < 4096:
+                for y in lines:                                  # "js" before "je": the screen has the new state when it hears of the end
+                    if c.jb.get(y[:2]) != y:
+                        c.jb[y[:2]] = y
+                        self._put(c, y)
+                for n, y in self.store.ends:
+                    if n > c.ends:
+                        c.ends = n
+                        self._put(c, y)
 
     def close(self):
         for c in self.clients:
@@ -1389,6 +1426,18 @@ def wanted(path, what):
             f.close()
     except (IOError, OSError, ValueError, AttributeError):
         return True
+
+
+def places(store):
+    """Where album folders can be, as in surround.c: the card, sticks, the Jukebox."""
+    e, d = os.environ.get('G80_SURROUND_ROOT'), os.environ.get('G80_APP_DIR')
+    if e:
+        return [e, store.root]
+    try:
+        m = ['/rw_data/media/%s/Surround' % x for x in os.listdir('/rw_data/media') if x[:1] != '.']
+    except (IOError, OSError):
+        m = []
+    return [os.path.join(d, '../../Surround')] * bool(d) + ['/navi/Surround'] + m + [store.root]
 
 
 def main():
@@ -1433,7 +1482,9 @@ def main():
             self.cmd, self.env = cmd
             return cp_music.LineProc.start(self)
     e.car = Car('sr_car', None, None, e.on_car, log)
-    srv = Server(e)
+    store = sr_store.Store(log)
+    e.where = lambda path: sr_store.where(path, lambda: places(store))
+    srv = Server(e, store=store)
     ctl = [3] if os.environ.get('G80_SERVICE') == '1' else []    # the launcher's line
 
     def ask(line):
@@ -1480,11 +1531,13 @@ def main():
                     elif card is not None:
                         card.answer(x.decode('ascii', 'replace'), time.time())
             e.tick()
+            store.job(e.reading())
             srv.tell()
             if card is not None:
                 card.job(e.snapshot(), time.time())
     finally:
         srv.close()
+        store.close()
         e.close()
         if e.car is not None:
             e.car.close(1.0)

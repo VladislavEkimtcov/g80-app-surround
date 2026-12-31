@@ -244,7 +244,7 @@ static void clean(char *t, size_t max)
     free(in);
 }
 
-static int load_album(raw_album *r, const char *dir, const char *folder, const g80j *tags_map)
+static int load_album(raw_album *r, const char *dir, const char *folder, const g80j *const *tags, int ntags)
 {
     memset(r, 0, sizeof *r);
     r->a.dir = strdup(dir);
@@ -278,7 +278,7 @@ static int load_album(raw_album *r, const char *dir, const char *folder, const g
     tags_from_json(g80j_get(j, "genres"), &r->a.genres, &r->a.ngenres);
     tags_from_json(g80j_get(j, "vibes"), &r->a.vibes, &r->a.nvibes);
     g80j_free(j);
-    apply_tags_overlay(&r->a, tags_map);
+    for (int i = 0; i < ntags; i++) apply_tags_overlay(&r->a, tags[i]);
     if (!r->a.ngenres && r->a.genre && r->a.genre[0])
         tags_from_legacy_genre(r->a.genre, &r->a.genres, &r->a.ngenres);
     if ((!r->a.genre || !r->a.genre[0]) && r->a.ngenres > 0) {
@@ -337,13 +337,58 @@ static g80j *load_root_tags(const char *root)
     return j;
 }
 
-void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
+static const g80j *albums_of(const g80j *tags)
+{
+    const g80j *m = g80j_get(tags, "albums");
+    return m && g80j_kind(m) == G80J_OBJ ? m : tags;
+}
+
+typedef struct { raw_album *v; int n, songs; } raw_list;
+
+/* The albums of one folder. store: it is the Jukebox: what the list has already is only marked. */
+static void load_root(raw_list *l, const char *root, const g80j *const *tags, int ntags, int store)
+{
+    struct stat st;
+    DIR *d = opendir(root);
+    for (struct dirent *e; d && (e = readdir(d)) && l->n < MAX_ALBUMS && l->songs < MAX_SONGS;) {
+        if (e->d_name[0] == '.') continue;
+        char *p = g80_find_file(root, e->d_name);
+        int have = 0;
+        if (store) {
+            char f[256];
+            snprintf(f, sizeof f, "%.255s", e->d_name);
+            clean(f, sizeof f);
+            for (int i = 0; i < l->n; i++) if (l->v[i].a.card && !strcmp(l->v[i].a.folder, f)) have = l->v[i].a.jb = 1;
+        }
+        if (!have && p && !stat(p, &st) && S_ISDIR(st.st_mode)) {
+            raw_album *m = realloc(l->v, sizeof *m * (size_t)(l->n + 1)), *r = &m[l->n];
+            const g80j *t[17];
+            g80j *own = NULL;
+            int nt = 0;
+            if (!m) { free(p); continue; }
+            l->v = m;
+            while (nt < ntags && nt < 16) { t[nt] = tags[nt]; nt++; }
+            if (store && (own = load_root_tags(p))) t[nt++] = albums_of(own);       /* what the card said about it when it was stored */
+            if (load_album(r, p, e->d_name, t, nt)) {
+                r->a.added = store ? (long long)st.st_mtime : added(&st);           /* sr_store.c has put it there */
+                r->a.card = !store; r->a.jb = store;
+                l->songs += r->a.n; l->n++;
+            } else free_raw(r);
+            g80j_free(own);
+        }
+        free(p);
+    }
+    if (d) closedir(d);
+}
+
+void sr_lib_load(sr_lib *l, const char *const *roots, int nroots, const char *store)
 {
     memset(l, 0, sizeof *l);
-    raw_album *raw = NULL;
-    int n = 0, total = 0;
+    raw_list rl = { NULL, 0, 0 };
     struct { dev_t d; ino_t i; } seen[16];
-    int nseen = 0;
+    g80j *tree[16];
+    const g80j *map[16];
+    int nseen = 0, ntree = 0;
     for (int k = 0; k < nroots; k++) {
         struct stat st;
         if (stat(roots[k], &st) || !S_ISDIR(st.st_mode)) continue;
@@ -351,26 +396,15 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
         for (int i = 0; i < nseen; i++) dup |= seen[i].d == st.st_dev && seen[i].i == st.st_ino;
         if (dup || nseen == 16) continue;
         seen[nseen].d = st.st_dev; seen[nseen++].i = st.st_ino;
-        g80j *troot = load_root_tags(roots[k]);
-        const g80j *tmap = g80j_get(troot, "albums");
-        if (!tmap || g80j_kind(tmap) != G80J_OBJ) tmap = troot;
-        DIR *d = opendir(roots[k]);
-        for (struct dirent *e; d && (e = readdir(d)) && n < MAX_ALBUMS && total < MAX_SONGS;) {
-            if (e->d_name[0] == '.') continue;
-            char *p = g80_find_file(roots[k], e->d_name);
-            if (p && !stat(p, &st) && S_ISDIR(st.st_mode)) {
-                raw_album *m = realloc(raw, sizeof *m * (size_t)(n + 1));
-                if (m) {
-                    raw = m;
-                    if (load_album(&raw[n], p, e->d_name, tmap)) { raw[n].a.added = added(&st); total += raw[n++].a.n; }
-                    else free_raw(&raw[n]);
-                }
-            }
-            free(p);
-        }
-        if (d) closedir(d);
-        g80j_free(troot);
+        g80j *t = load_root_tags(roots[k]);
+        const g80j *m = t ? albums_of(t) : NULL;
+        load_root(&rl, roots[k], &m, t != NULL, 0);
+        if (t) { tree[ntree] = t; map[ntree++] = m; }
     }
+    if (store) load_root(&rl, store, map, ntree, 1);
+    for (int i = 0; i < ntree; i++) g80j_free(tree[i]);
+    raw_album *raw = rl.v;
+    int n = rl.n, total = rl.songs;
     if (n) qsort(raw, (size_t)n, sizeof *raw, cmp_album);          /* sr_album is the first member */
     l->albums = calloc((size_t)n + 1, sizeof *l->albums);
     l->songs = calloc((size_t)total + 1, sizeof *l->songs);
@@ -413,10 +447,19 @@ void sr_lib_free(sr_lib *l)
     memset(l, 0, sizeof *l);
 }
 
+static const char *in_album(const char *path)            /* "folder/song.ac3" */
+{
+    const char *p = strrchr(path, '/');
+    while (p && p > path && p[-1] != '/') p--;
+    return p ? p : path;
+}
+
 int sr_lib_find(const sr_lib *l, const char *path, int hint)
 {
     if (hint >= 0 && hint < l->nsongs && !strcmp(l->songs[hint].path, path)) return hint;
     for (int i = 0; i < l->nsongs; i++) if (!strcmp(l->songs[i].path, path)) return i;
+    const char *t = in_album(path);
+    if (*t) for (int i = 0; i < l->nsongs; i++) if (!strcmp(in_album(l->songs[i].path), t)) return i;
     return -1;
 }
 

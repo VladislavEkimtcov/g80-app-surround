@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tests of the player service: the bursts against ffmpeg's own S/PDIF muxer, the source rules with a fake car,
 and the whole process with a stand-in aplay whose recording is decoded again."""
+import json
 import os
 import random
 import shutil
@@ -18,6 +19,7 @@ sys.path.insert(0, D)
 import surroundd as sd  # noqa: E402
 import sr_car  # noqa: E402
 import sr_keep  # noqa: E402
+import sr_store  # noqa: E402
 
 DATA = os.path.join(D, 'data')
 FF = shutil.which('ffmpeg')
@@ -430,6 +432,22 @@ class Car(unittest.TestCase):
         self.assertEqual((self.e.gen, self.st()[2], self.up()), (7, '1', ['B']))
         self.assertEqual(self.e.command('list')[0].split('\t')[2:], ['3', '7', '2', '2', ''])
         self.assertEqual(self.heard(), ['New', 'B'])
+
+    def test_another_album_keeps_the_output(self):
+        """Between "clear" and "play" there is no song: the output waits, it is not opened again."""
+        self.go()
+        self.pull(30)
+        n = len(self.outs) if hasattr(self, 'outs') else None
+        out = self.e.out
+        self.e.command('clear\t7')
+        self.assertEqual(self.pull(), self.e.quiet['ac3'][0])
+        self.e.command('add\t%s\tNew\tArtist\tAlbum' % self.files[0])
+        self.e.command('play\t0')
+        self.run_for(1)
+        self.assertTrue(self.e.out is out and n == (len(self.outs) if hasattr(self, 'outs') else None))
+        self.e.command('clear\t8')                               # and nothing follows
+        self.run_for(self.e.FILL_S + 1)
+        self.assertIsNone(self.e.pull(out))
 
     def test_queue_alone(self):
         self.e.command('clear')
@@ -1662,6 +1680,114 @@ def side_by_side(module, parts):
         bad += p.returncode != 0
         print('%s: %s' % (n, t if p.returncode else t.strip().split('\n')[-3]))
     sys.exit(bad)
+
+
+STORE = os.path.join(D, 'build/host/surround/surround-store')
+
+
+class Names(unittest.TestCase):
+    def test_bytes_come_through(self):
+        """The unit's file names are not UTF-8: from the UI's line to the file and to the card's list, and back."""
+        line = b'add\t/navi/Surround/Caf\xe9/01.ac3\tT\tA\tB'
+        t = sd.text(line)
+        self.assertEqual(sd.data(t), line)
+        self.assertEqual(sr_store.raw(t), line)
+        q = sr_keep.queue_bytes([t.split('\t')[1:]], [0], {}, 0, 0)
+        self.assertEqual(sr_keep._b(sr_keep.parse_queue(q)['queue'][0][0]), b'/navi/Surround/Caf\xe9/01.ac3')
+
+
+class Jukebox(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        os.makedirs(self.d + '/usr/store/surround/.tmp-Half-1')
+        self.card = self.d + '/card/Surround'
+        for a in ('A', 'B', 'C'):
+            os.makedirs('%s/%s' % (self.card, a))
+            with open('%s/%s/01.ac3' % (self.card, a), 'wb') as f:
+                f.write(b'x' * 900000)
+        self.s = self.new()
+
+    def tearDown(self):
+        self.s.close()
+        shutil.rmtree(self.d)
+
+    def new(self, binary=STORE):
+        return sr_store.Store(root=self.d + '/usr/store', binary=binary)
+
+    def ask(self, a, added='1000000000'):
+        self.assertTrue(self.s.command('store', [self.card + '/' + a, a, added, 'Rock', '1975', 'prog-rock,art-rock', '']))
+
+    def run_all(self, secs=20, playing=False):
+        end = time.time() + secs
+        while (self.s.now or self.s.wait) and time.time() < end:
+            self.s.job(playing)
+            time.sleep(0.01)
+        self.assertEqual((self.s.now, self.s.wait), (None, []))
+
+    @unittest.skipUnless(os.path.exists(STORE), 'build.sh host first')
+    def test_work(self):
+        self.ask('A')
+        self.ask('B')
+        self.ask('A')                                            # asked for already
+        self.ask('C')
+        self.s.command('nostore', ['B'])
+        self.assertEqual(self.s.lines()[1:], ['jw\tA\tC', 'js'])
+        self.run_all()
+        self.assertEqual(sorted(os.listdir(self.d + '/usr/store/surround')), ['A', 'C'])          # and the half one is gone
+        self.assertEqual(self.s.lines()[1:], ['jw', 'js\tA\tC'])
+        self.assertEqual([e for _n, e in self.s.ends], ['je\tstore\tA\t0', 'je\tstore\tC\t0'])
+        self.assertEqual(int(os.stat(self.d + '/usr/store/surround/A').st_mtime), 1000000000)
+        self.assertEqual(json.loads(rd(self.d + '/usr/store/surround/A/tags.json').decode()),
+                         {'albums': {'A': {'genre': 'Rock', 'year': 1975, 'genres': ['prog-rock', 'art-rock']}}})
+        self.ask('A')                                            # it is there
+        self.assertEqual(self.s.wait, [])
+        self.s.command('unstore', ['A'])
+        self.s.command('unstore', ['B'])                         # it is not
+        self.run_all()
+        self.assertEqual(os.listdir(self.d + '/usr/store/surround'), ['C'])
+        self.assertTrue(os.path.exists(self.card + '/A/01.ac3'))
+
+    @unittest.skipUnless(os.path.exists(STORE), 'build.sh host first')
+    def test_the_card_goes(self):
+        self.ask('A')
+        shutil.rmtree(self.card)
+        self.run_all()
+        self.assertEqual(self.s.ends[-1][1], 'je\tstore\tA\t-2')
+        self.assertEqual(os.listdir(self.d + '/usr/store/surround'), [])
+
+    @unittest.skipUnless(os.path.exists(STORE), 'build.sh host first')
+    def test_the_service_ends(self):
+        with open(self.card + '/A/02.ac3', 'wb') as f:
+            f.write(b'x' * 60000000)
+        self.ask('A')
+        end = time.time() + 10
+        while not self.s.done[0] and time.time() < end:
+            self.s.job(True)
+            time.sleep(0.01)
+        p = self.s.p
+        t = time.time()
+        self.s.close()
+        self.assertTrue(time.time() - t < 2.5)
+        self.assertNotEqual(p.poll(), None)
+        self.assertEqual(os.listdir(self.d + '/usr/store/surround'), [])
+
+    def test_not_there(self):
+        """No Jukebox folder of ours, or an old package without the program: no line of it on the screen."""
+        for s in (self.new('/nowhere'), sr_store.Store(root=self.d + '/none/store', binary=STORE)):
+            self.assertEqual(s.lines(), [])
+            self.assertTrue(s.command('store', ['/x', 'x', '0', '', '0', '', '']))
+            s.job(False)
+            self.assertEqual(s.wait and s.wait[0][0], s.wait and 'clean')
+
+    def test_where(self):
+        roots = lambda: [self.card, self.d + '/usr/store/surround']      # noqa: E731
+        os.makedirs(self.d + '/usr/store/surround/D')
+        with open(self.d + '/usr/store/surround/D/01.ac3', 'wb') as f:
+            f.write(b'x')
+        self.assertEqual(sr_store.where(self.card + '/A/01.ac3', roots), self.card + '/A/01.ac3')
+        self.assertEqual(sr_store.where(self.card + '/D/01.ac3', roots), self.d + '/usr/store/surround/D/01.ac3')
+        self.assertEqual(sr_store.where('/usr_data/g80/store/surround/A/01.ac3', roots), self.card + '/A/01.ac3')
+        self.assertEqual(sr_store.where('/x/N/01.ac3', roots), '/x/N/01.ac3')
 
 
 if __name__ == '__main__':

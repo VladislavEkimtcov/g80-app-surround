@@ -300,5 +300,105 @@ class Similar(Both):
         self.assertEqual(self.now()[:7], 'now Two', self.title)
 
 
+class Jukebox(Both):
+    """One and Two are on the card. One goes into the car's Jukebox, off the card, and out of the Jukebox again."""
+    test_winding = test_queue = None
+
+    def library(self, lib):
+        os.mkdir(self.d + '/usr')                                # /usr_data/g80
+        os.environ.update(G80_JUKEBOX_ROOT=self.d + '/usr/store', G80_SURROUND_STORE=os.path.join(D, 'build/host/surround/surround-store'))
+        Both.library(self, lib, ('One', 'Caf\u00e9'), 3, 4)
+        with open(lib + '/One/cover.jpg', 'wb') as f:
+            f.write(b'x' * 1000)
+        with open(lib + '/tags.json', 'w') as f:
+            json.dump({'albums': {'One': {'genres': ['prog-rock'], 'vibes': ['epic'], 'year': 1975}}}, f)
+        os.utime(lib + '/One', (1e9, 1e9))
+        self.store = self.d + '/usr/store/surround'
+
+    def until(self, what, secs=20):
+        end = time.time() + secs
+        while not what() and time.time() < end:
+            time.sleep(0.05)
+        if not what():
+            self.tell()
+        self.assertTrue(what())
+
+    def ui_again(self):
+        self.line.close()
+        self.ui.wait(10)
+        self.ui.stderr.close()
+        self.line, theirs = socket.socketpair()
+        self.ui = subprocess.Popen(['/bin/sh', '-c', 'exec "$0" 3<&%d' % theirs.fileno(), UI], env=self.env, pass_fds=[theirs.fileno()],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        theirs.close()
+        self.line.settimeout(0.2)
+        self.title = ''
+        time.sleep(1)
+
+    def test_there_and_back(self):
+        self.key('jog 3', 'push', 'jog 1', 'menu', 'jog 4')      # Albums, One: Minimize, Sound, Add, More Like This, Store in Jukebox
+        self.expect('menu 4 of 8')
+        self.key('push')
+        self.until(lambda: os.path.isdir(self.store + '/One'))
+        self.assertEqual(sorted(os.listdir(self.store + '/One')), ['01 One1.ac3', '02 One2.ac3', '03 One3.ac3', 'cover.jpg', 'tags.json'])
+        self.assertEqual(rd(self.store + '/One/02 One2.ac3'), rd(self.d + '/lib/One/02 One2.ac3'))
+        with open(self.store + '/One/tags.json') as f:
+            self.assertEqual(json.load(f), {'albums': {'One': {'genres': ['prog-rock'], 'vibes': ['epic'], 'year': 1975, 'genre': 'prog-rock'}}})
+        # the first song plays from the card; then the card has lost the album: the list goes on from the Jukebox
+        self.key('push', 'push')
+        self.expect('now One1 1')
+        shutil.rmtree(self.d + '/lib/One')
+        self.key('right')
+        self.expect('now One2 1')
+        time.sleep(0.6)
+        self.assertEqual(self.player()[:2], ('play', 1))
+        # the screen opened again: the album is there, and it is the song that plays
+        self.ui_again()
+        self.key('jog 1', 'push')
+        self.expect('now One2 1')
+        self.key('back', 'jog 2', 'push', 'jog 1', 'menu', 'jog 5')          # Albums, One: ... Now Playing is a line, too
+        self.expect('menu 5 of 8')
+        self.key('push')                                         # it is nowhere else: asked twice
+        self.expect('menu 5 of 8')
+        time.sleep(0.5)
+        self.assertTrue(os.path.isdir(self.store + '/One'))
+        self.key('push')
+        self.until(lambda: not os.path.exists(self.store + '/One'))
+        self.expect('main 2')                                    # on Albums, without Now Playing above it; the library is read again; its music has stopped
+        self.assertEqual(self.player()[0], 'stop')
+        self.key('jog 9', 'jog -1')
+        self.key('back')
+
+    def test_accents(self):
+        """An album whose name is not plain, stored, and played from there."""
+        self.key('jog 3', 'push', 'menu', 'jog 4', 'push')
+        self.until(lambda: os.path.isdir(self.store + '/Caf\u00e9'))
+        shutil.rmtree(self.d + '/lib/Caf\u00e9')
+        self.ui_again()
+        self.key('jog 3', 'push', 'push', 'push')
+        self.expect('now Caf\u00e91 1')
+        time.sleep(0.6)
+        self.assertEqual(self.player()[0], 'play')
+
+    def test_the_menu_is_open(self):
+        """The Jukebox line comes while the menu is open: the selection stays on its line."""
+        self.p.send_signal(signal.SIGKILL)
+        self.p.wait()
+        self.ui_again()
+        self.key('jog 3', 'push', 'menu', 'jog 4')               # ... More Like This, Autoplay
+        self.expect('menu 4 of 7')
+        self.service()
+        self.expect('menu 5 of 8')
+
+    def test_cancel(self):
+        with open(self.d + '/lib/One/04 Long.ac3', 'wb') as f:   # 100 MB: 1.6 s and more
+            f.write(rd(DATA + '/check.ac3') * 290)
+        self.key('jog 3', 'push', 'jog 1', 'menu', 'jog 4', 'push')
+        self.until(lambda: os.path.isdir(self.store) and [x for x in os.listdir(self.store) if x[:5] == '.tmp-'])
+        self.key('menu', 'jog 4', 'push')
+        self.until(lambda: os.listdir(self.store) == [])
+        self.expect('albums 1')
+
+
 if __name__ == '__main__':
     side_by_side(sys.modules['__main__'], lambda c: [c.__name__ + '.' + n for n in unittest.TestLoader().getTestCaseNames(c)])

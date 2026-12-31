@@ -137,7 +137,7 @@ int main(int c, char **v)
     sr_lib l;
     if (c < 2) return 2;
     const char *root[1] = { v[1] };
-    sr_lib_load(&l, root, 1);
+    sr_lib_load(&l, root, 1, NULL);
     double t0 = ms();
     sr_suggest *sg = sr_suggest_new(&l);
     if (!sg) return 1;

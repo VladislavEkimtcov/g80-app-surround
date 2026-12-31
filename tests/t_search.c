@@ -18,7 +18,7 @@ int main(int c, char **v)
     static sr_hit h[4000];
     const char *root[1] = { v[1] };
     int bad = 0;
-    sr_lib_load(&l, root, 1);
+    sr_lib_load(&l, root, 1, NULL);
     if (c > 2 && !strcmp(v[2], "--paths")) {
         for (int i = 0; i < l.nsongs; i++) {
             int no = access(l.songs[i].path, R_OK) != 0;
