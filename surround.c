@@ -32,6 +32,7 @@
 #include "sr_lib.h"
 #include "sr_link.h"
 #include "sr_put.h"
+#include "sr_suggest.h"
 
 #define W G80_APP_W
 #define H G80_APP_H
@@ -44,8 +45,8 @@
 #define COL_SEL1 0x3f8ff0ffu
 #define COL_SEL2 0x1b5fc4ffu
 
-enum { S_MAIN, S_SEARCH, S_FLOW, S_ALBUMS, S_ARTISTS, S_ARTIST, S_TRACKS, S_SONGS, S_NOW, S_SETTINGS, S_QUEUE, S_NEW, S_CHECK };
-enum { M_SEARCH, M_NOW, M_FLOW, M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_QUEUE, M_NEW, M_N };       /* kept in surround.json: new ones at the end */
+enum { S_MAIN, S_SEARCH, S_FLOW, S_ALBUMS, S_ARTISTS, S_ARTIST, S_TRACKS, S_SONGS, S_NOW, S_SETTINGS, S_QUEUE, S_NEW, S_SUGGEST, S_MOODS, S_CHECK };
+enum { M_SEARCH, M_NOW, M_FLOW, M_ALBUMS, M_ARTISTS, M_SONGS, M_SHUFFLE, M_SETTINGS, M_QUEUE, M_NEW, M_SUGGEST, M_N };       /* kept in surround.json: new ones at the end */
 enum { R_NONE, R_FLAG, R_RAW, R_STEREO };
 #define MB_W 104                /* the menu button in the title bar */
 #define QB_W 132                /* the queue's button beside it */
@@ -114,6 +115,10 @@ typedef struct {
     int sk_run, sk_dir; uint64_t sk_click;      /* clicks in one fast turn */
     int min;                    /* 1: Minimize was picked; 2: opened again where it was, the player's list is not here yet */
     char min_at[600], min_q[64];        /* the screens Minimize left, as in surround.json; the search */
+    /* suggestions */
+    sr_suggest *sg;
+    sr_rec rec[20]; int nrec, rec_arg;
+    char recent[5][128]; int nrecent;
 } app;
 
 static screen *top(app *p) { return &p->st[p->depth]; }
@@ -400,6 +405,9 @@ static int album_of_artist(const app *p, int artist, int k)
 #define ADD_W_SR 88             /* the same in the narrow list of the search */
 #define AL_Y 500                /* "Add Album", under the cover */
 #define AL_H 106
+#define SG_MIX_Y 414            /* Suggestions left pane: Play Mix and Moods buttons */
+#define SG_MOOD_Y 514
+#define SG_BH 86
 #define QU_LW 800               /* the queue on the left, its buttons on the right */
 #define SR_LW 520               /* search results pane on the left; keyboard on the right */
 #define SR_IN_X 532
@@ -424,10 +432,12 @@ static int count(const app *p, const screen *s)
     case S_SONGS: return p->lib.nsongs;
     case S_SETTINGS: return 3;
     case S_QUEUE: return p->nup;
+    case S_SUGGEST: return p->nrec;
+    case S_MOODS: return sr_mood_count();
     default: return 0;
     }
 }
-static double list_x(const screen *s) { return s->type == S_TRACKS ? 440 : 0; }
+static double list_x(const screen *s) { return s->type == S_TRACKS || s->type == S_SUGGEST ? 440 : 0; }
 static double list_w(const screen *s) { return s->type == S_MAIN ? 640 : s->type == S_SEARCH ? SR_LW : s->type == S_QUEUE ? QU_LW : W - list_x(s); }
 static double max_scroll(const app *p, const screen *s) { double m = count(p, s) * ROW - (H - TOP); return m > 0 ? m : 0; }
 static void clamp_scroll(app *p) { screen *s = top(p); double m = max_scroll(p, s); if (s->scroll > m) s->scroll = m; if (s->scroll < 0) s->scroll = 0; }
@@ -447,7 +457,9 @@ static void main_menu(app *p)
     if (p->ps.i >= 0 || p->last_path[0]) p->main_items[n++] = M_NOW;
     if (p->nup) p->main_items[n++] = M_QUEUE;
     if (p->lib.nnew) p->main_items[n++] = M_NEW;
-    for (int i = M_FLOW; i <= M_SETTINGS; i++) if (p->lib.nalbums || i == M_SETTINGS) p->main_items[n++] = i;
+    for (int i = M_FLOW; i < M_SETTINGS; i++) if (p->lib.nalbums) p->main_items[n++] = i;
+    if (p->lib.nalbums >= 2) p->main_items[n++] = M_SUGGEST;
+    p->main_items[n++] = M_SETTINGS;
     p->main_n = n;
     p->st[0].sel = 0;
     for (int i = 0; i < n; i++) if (p->main_items[i] == had) p->st[0].sel = i;
@@ -474,12 +486,30 @@ static int songs_of(const app *p, const screen *s, int i, int *first)
         break;
     case S_ALBUMS: al = l->by_title[i]; break;
     case S_NEW: al = l->by_new[i]; break;
+    case S_SUGGEST: if (i < p->nrec) al = p->rec[i].album; break;
     case S_ARTIST: al = album_of_artist(p, s->arg, i); break;
     case S_FLOW: al = i; break;
     }
     if (al < 0) return 0;
     *first = l->albums[al].first;
     return l->albums[al].n;
+}
+static int album_of_sel(const app *p, const screen *s, int i)
+{
+    const sr_lib *l = &p->lib;
+    if (s->type == S_NOW) { int cs = cur_song(p); return cs >= 0 ? l->songs[cs].album : -1; }
+    if (s->type == S_TRACKS) return s->arg;
+    if (s->type == S_ALBUMS && i >= 0 && i < l->nalbums) return l->by_title[i];
+    if (s->type == S_NEW && i >= 0 && i < l->nnew) return l->by_new[i];
+    if (s->type == S_SUGGEST && i >= 0 && i < p->nrec) return p->rec[i].album;
+    if (s->type == S_ARTIST && i >= 0 && i < l->artists[s->arg].n) return album_of_artist(p, s->arg, i);
+    if (s->type == S_FLOW && i >= 0 && i < l->nalbums) return i;
+    if (s->type == S_SONGS && i >= 0 && i < l->nsongs) return l->songs[l->song_az[i]].album;
+    if (s->type == S_SEARCH && !p->kb_zone && i >= 0 && i < p->sr_nres) {
+        if (p->sr_hits[i].kind == SR_HIT_ALBUM) return p->sr_hits[i].idx;
+        if (p->sr_hits[i].kind == SR_HIT_SONG) return l->songs[p->sr_hits[i].idx].album;
+    }
+    return -1;
 }
 static int all_queued(const app *p, int first, int n)
 {
@@ -489,7 +519,7 @@ static int all_queued(const app *p, int first, int n)
 /* the width of the + at the end of line i, 0: it has none */
 static int add_w(const app *p, const screen *s, int i)
 {
-    if (s->type == S_TRACKS || s->type == S_SONGS) return ADD_W;
+    if (s->type == S_TRACKS || s->type == S_SONGS || s->type == S_SUGGEST) return ADD_W;
     return s->type == S_SEARCH && p->sr_hits[i].kind == SR_HIT_SONG ? ADD_W_SR : 0;
 }
 
@@ -504,7 +534,7 @@ static void get_row(app *p, const screen *s, int i, row *r)
     r->sub = 1;
     switch (s->type) {
     case S_MAIN: {
-        static const char *const T[] = { "Search", "Now Playing", "Cover Flow", "Albums", "Artists", "Songs", "Shuffle Songs", "Settings", "Queue", "New" };
+        static const char *const T[] = { "Search", "Now Playing", "Cover Flow", "Albums", "Artists", "Songs", "Shuffle Songs", "Settings", "Queue", "New", "Suggestions" };
         snprintf(r->a, sizeof r->a, "%s", p->main_items[i] == M_NOW && p->ps.i < 0 ? "Continue" : T[p->main_items[i]]);
         break;
     }
@@ -571,6 +601,18 @@ static void get_row(app *p, const screen *s, int i, row *r)
         snprintf(r->a, sizeof r->a, "%s", g ? g->title : "This song is not on the card");
         if (g) snprintf(r->b, sizeof r->b, "%s", l->albums[g->album].artist);
         if (g && g->secs > 0) mmss(r->r, sizeof r->r, g->secs);
+        r->sub = 0;
+        break;
+    }
+    case S_SUGGEST: {
+        const sr_rec *rc = &p->rec[i];
+        const sr_album *a = &l->albums[rc->album];
+        r->art = rc->album;
+        snprintf(r->a, sizeof r->a, "%s", a->title);
+        if (rc->reason[0]) snprintf(r->b, sizeof r->b, "%s  \xc2\xb7  %s", a->artist, rc->reason);
+        else snprintf(r->b, sizeof r->b, "%s", a->artist);
+        snprintf(r->r, sizeof r->r, "%d%%", rc->score);
+        r->now = cs >= 0 && l->songs[cs].album == rc->album;
         r->sub = 0;
         break;
     }
@@ -1260,8 +1302,115 @@ static void draw_search(app *p, cairo_t *cr)
     }
 }
 
+/* ---------------------------------------------------------------- suggestions */
+static void remember_album(app *p, int al)
+{
+    if (al < 0 || al >= p->lib.nalbums || !p->lib.albums[al].folder || !p->lib.albums[al].folder[0]) return;
+    const char *f = p->lib.albums[al].folder;
+    int had = -1;
+    for (int i = 0; i < p->nrecent; i++) if (!strcasecmp(p->recent[i], f)) { had = i; break; }
+    if (had == 0) return;
+    if (had > 0) {
+        char tmp[128];
+        snprintf(tmp, sizeof tmp, "%s", p->recent[had]);
+        for (int i = had; i > 0; i--) snprintf(p->recent[i], sizeof p->recent[i], "%s", p->recent[i - 1]);
+        snprintf(p->recent[0], sizeof p->recent[0], "%s", tmp);
+    } else {
+        int lim = p->nrecent < 5 ? p->nrecent : 4;
+        for (int i = lim; i > 0; i--) snprintf(p->recent[i], sizeof p->recent[i], "%s", p->recent[i - 1]);
+        snprintf(p->recent[0], sizeof p->recent[0], "%.127s", f);
+        if (p->nrecent < 5) p->nrecent++;
+    }
+}
+
+static void ensure_suggest(app *p)
+{
+    if (!p->sg) p->sg = sr_suggest_new(&p->lib);
+}
+
+static void compute_suggest(app *p, int arg)
+{
+    ensure_suggest(p);
+    p->rec_arg = arg;
+    p->nrec = 0;
+    if (!p->sg || p->lib.nalbums < 1) return;
+    if (arg >= 0 && arg < p->lib.nalbums) {
+        p->nrec = sr_suggest_similar(p->sg, arg, p->rec, 20);
+    } else if (arg <= -100) {
+        p->nrec = sr_suggest_mood(p->sg, -100 - arg, p->rec, 20);
+    } else {
+        int seeds[6], nseeds = 0;
+        float weights[6];
+        int cs = cur_song(p);
+        if (cs >= 0) { seeds[nseeds] = p->lib.songs[cs].album; weights[nseeds++] = 1.5f; }
+        for (int i = 0; i < p->nrecent && nseeds < 6; i++) {
+            int al = sr_lib_find_album_folder(&p->lib, p->recent[i]);
+            if (al < 0) continue;
+            int dup = 0;
+            for (int k = 0; k < nseeds; k++) dup |= seeds[k] == al;
+            if (!dup) { seeds[nseeds] = al; weights[nseeds++] = 1.0f / (1.0f + 0.35f * (float)i); }
+        }
+        if (nseeds > 0) p->nrec = sr_suggest_mix(p->sg, seeds, weights, nseeds, p->rec, 20);
+        if (!p->nrec) p->nrec = sr_suggest_mood(p->sg, 2, p->rec, 20);  /* 5.1 Showcase fallback */
+        if (!p->nrec && p->lib.nalbums >= 2) p->nrec = sr_suggest_similar(p->sg, 0, p->rec, 20);
+    }
+}
+
+static void mood_rect(int i, double *x, double *y, double *w, double *h)
+{
+    int col = i % 2, row = i / 2;
+    *w = 604; *h = 118;
+    *x = 24 + col * 628;
+    *y = TOP + 22 + row * 134;
+}
+
+static int mood_hit(int x, int y)
+{
+    for (int i = 0; i < sr_mood_count(); i++) {
+        double bx, by, bw, bh;
+        mood_rect(i, &bx, &by, &bw, &bh);
+        if (x >= bx && x < bx + bw && y >= by && y < by + bh) return i + 1;
+    }
+    return 0;
+}
+
+static void draw_moods(app *p, cairo_t *cr)
+{
+    int sel = top(p)->sel;
+    for (int i = 0; i < sr_mood_count(); i++) {
+        const sr_mood *m = sr_mood_get(i);
+        double x, y, w, h;
+        mood_rect(i, &x, &y, &w, &h);
+        g80_round_rect(cr, x, y, w, h, 16);
+        if (p->press == i + 1) { g80_set_color(cr, G80_COL_PRESSED); cairo_fill(cr); }
+        else if (i == sel) {
+            cairo_pattern_t *g = cairo_pattern_create_linear(0, y, 0, y + h);
+            cairo_pattern_add_color_stop_rgb(g, 0, .25, .56, .94);
+            cairo_pattern_add_color_stop_rgb(g, 1, .10, .37, .77);
+            cairo_set_source(cr, g);
+            cairo_fill(cr);
+            cairo_pattern_destroy(g);
+        } else {
+            g80_set_color(cr, 0x1c2229ffu);
+            cairo_fill_preserve(cr);
+            g80_set_color(cr, 0x313944ffu);
+            cairo_set_line_width(cr, 2);
+            cairo_stroke(cr);
+        }
+        if (i == sel) g80_focus_ring(cr, x, y, w, h, 16);
+        g80_text(cr, G80_FONT_BOLD, 38, x + 32, y + 54, G80_COL_TEXT, m->name);
+        g80_text(cr, G80_FONT_REGULAR, 26, x + 32, y + 92, i == sel ? G80_COL_TEXT : G80_COL_TEXT2, m->subtitle);
+        g80_set_color(cr, i == sel ? G80_COL_TEXT : 0x6d7884ffu);
+        cairo_set_line_width(cr, 5);
+        cairo_move_to(cr, x + w - 42, y + h / 2 - 14);
+        cairo_line_to(cr, x + w - 28, y + h / 2);
+        cairo_line_to(cr, x + w - 42, y + h / 2 + 14);
+        cairo_stroke(cr);
+    }
+}
+
 /* ---------------------------------------------------------------- the side menu, as the factory's sound sources have it */
-enum { MI_SOUND, MI_MIN, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_CHECK, MI_STOP, MI_ADD };
+enum { MI_SOUND, MI_MIN, MI_NOW, MI_ALBUM, MI_SHUFFLE, MI_REPEAT, MI_RESUME, MI_CHECK, MI_STOP, MI_ADD, MI_LIKE };
 #define MN_W 600
 #define MN_ROW ((H - TOP) / 8)   /* all lines at once */
 
@@ -1273,16 +1422,17 @@ static void menu_items(app *p)
     if (!(top(p)->type == S_SEARCH && p->kb_zone) && songs_of(p, top(p), top(p)->sel, &first)) it[n++] = MI_ADD;       /* what is selected */
     if (top(p)->type == S_NOW) { if (cur_song(p) >= 0) it[n++] = MI_ALBUM; } else if (p->ps.i >= 0) it[n++] = MI_NOW;
     if (p->nq) { it[n++] = MI_SHUFFLE; it[n++] = MI_REPEAT; }
+    if (p->lib.nalbums >= 2 && album_of_sel(p, top(p), top(p)->sel) >= 0 && n < 7) it[n++] = MI_LIKE;
     it[n++] = MI_RESUME;
     if (n + active(p) < 8) it[n++] = MI_CHECK;          /* no room: it is in Settings, too */
-    if (active(p)) it[n++] = MI_STOP;
+    if (active(p) && n < 8) it[n++] = MI_STOP;
     p->menu_n = n;
     if (p->menu_sel >= n) p->menu_sel = n - 1;
 }
 
 static void draw_menu(app *p, cairo_t *cr)
 {
-    static const char *const T[] = { "Sound Settings", "Minimize", "Now Playing", "Go to Album", "Shuffle", "Repeat", "Resume Playback", "Sound Check", "Stop Music", "Add to Queue" };
+    static const char *const T[] = { "Sound Settings", "Minimize", "Now Playing", "Go to Album", "Shuffle", "Repeat", "Resume Playback", "Sound Check", "Stop Music", "Add to Queue", "More Like This" };
     static const char *const REP[] = { "Off", "All", "One Song" };
     double x = W - MN_W;
     menu_items(p);
@@ -1360,6 +1510,44 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
     case S_SONGS: draw_list(p, cr); top_bar(p, cr, "Songs"); break;
     case S_SETTINGS: draw_list(p, cr); top_bar(p, cr, "Settings"); break;
     case S_QUEUE: draw_queue(p, cr); top_bar(p, cr, "Queue"); break;
+    case S_MOODS: draw_moods(p, cr); top_bar(p, cr, "Moods"); break;
+    case S_SUGGEST: {
+        if (p->rec_arg != s->arg || !p->sg) compute_suggest(p, s->arg);
+        char title[128], cap[128];
+        if (s->arg >= 0 && s->arg < p->lib.nalbums) {
+            snprintf(title, sizeof title, "Like %s", p->lib.albums[s->arg].title);
+            snprintf(cap, sizeof cap, "More like %.90s", p->lib.albums[s->arg].artist);
+        } else if (s->arg <= -100) {
+            const sr_mood *m = sr_mood_get(-100 - s->arg);
+            snprintf(title, sizeof title, "%s", m ? m->name : "Mood");
+            snprintf(cap, sizeof cap, "%s", m ? m->subtitle : "");
+        } else {
+            snprintf(title, sizeof title, "For You");
+            snprintf(cap, sizeof cap, p->nrecent || cur_song(p) >= 0 ? "Based on your listening" : "Top surround picks");
+        }
+        if (p->nrec) {
+            draw_list(p, cr);
+            int al = s->sel >= 0 && s->sel < p->nrec ? p->rec[s->sel].album : p->rec[0].album;
+            draw_cover(p, cr, al, 90, TOP + 20, 260, 0);
+        } else {
+            g80_text_box(cr, G80_FONT_REGULAR, 34, 28, 460, TOP, W - 490, H - TOP, G80_ALIGN_CENTER, G80_COL_TEXT2,
+                         "No matching albums yet.\nTry another mood or add genre/vibe tags.");
+        }
+        double cw = g80_text_width(cr, G80_FONT_REGULAR, 28, cap);
+        if (cw > 380) cw = 380;
+        text_cut(cr, G80_FONT_REGULAR, 28, 220 - cw / 2, TOP + 318, 384, G80_COL_TEXT2, cap);
+        g80_round_rect(cr, 32, SG_MIX_Y, 376, SG_BH, 14);
+        g80_set_color(cr, p->press == 1 ? G80_COL_PRESSED : p->nrec ? COL_SEL2 : 0x1a1f26ffu);
+        cairo_fill(cr);
+        play_glyph(cr, 78, SG_MIX_Y + SG_BH / 2, 34, 0, p->nrec ? G80_COL_TEXT : 0x59636effu);
+        g80_text(cr, G80_FONT_BOLD, 36, 118, SG_MIX_Y + SG_BH / 2 + 13, p->nrec ? G80_COL_TEXT : 0x59636effu, "Play Mix");
+        g80_round_rect(cr, 32, SG_MOOD_Y, 376, SG_BH, 14);
+        g80_set_color(cr, p->press == 2 ? G80_COL_PRESSED : 0x232a33ffu);
+        cairo_fill(cr);
+        g80_text(cr, G80_FONT_BOLD, 36, 220 - g80_text_width(cr, G80_FONT_BOLD, 36, "Moods") / 2, SG_MOOD_Y + SG_BH / 2 + 13, G80_COL_TEXT, "Moods");
+        top_bar(p, cr, title);
+        break;
+    }
     case S_TRACKS: {
         const sr_album *al = &p->lib.albums[s->arg];
         draw_list(p, cr);
@@ -1392,7 +1580,7 @@ static void draw(g80_app *a, cairo_t *cr, void *ud)
 static void tell(app *p)
 {
     char t[200];
-    static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "queue", "new", "check" };
+    static const char *const N[] = { "main", "search", "flow", "albums", "artists", "artist", "tracks", "songs", "now", "settings", "queue", "new", "suggest", "moods", "check" };
     int s = cur_song(p);
     if (p->sk_on && g80_headless(p->a)) { snprintf(t, sizeof t, "now %.150s seek", s >= 0 ? p->lib.songs[s].title : "-"); g80_set_title(p->a, t); return; }
     if (p->menu && g80_headless(p->a)) { snprintf(t, sizeof t, "menu %d of %d", p->menu_sel, p->menu_n); g80_set_title(p->a, t); return; }
@@ -1498,7 +1686,9 @@ static void go(app *p, int type, int arg, int sel)
     if (p->depth < 7) p->depth++;
     screen *s = top(p);
     s->type = type; s->arg = arg; s->sel = sel; s->scroll = 0;
-    if (type == S_FLOW) p->flow = sel; else show_sel(p);
+    if (type == S_FLOW) p->flow = sel;
+    else if (type == S_SUGGEST) { compute_suggest(p, arg); show_sel(p); }
+    else show_sel(p);
     g80_redraw(p->a);
 }
 static void go_now(app *p) { if (top(p)->type != S_NOW) go(p, S_NOW, 0, B_PLAY); }
@@ -1584,6 +1774,7 @@ static void play(app *p, const int *songs, int n, int i, int shuffle, double pos
     p->ps.i = i; p->ps.pos = pos; p->ps.dur = 0; p->ps_at = g80_now_ms(p->a);
     strcpy(p->ps.state, "wait");
     p->last_note[0] = 0;
+    remember_album(p, p->lib.songs[c[i]].album);
     main_menu(p);
     go_now(p);
 }
@@ -1880,6 +2071,7 @@ static void menu_press(app *p, int i)
     case MI_MIN: minimize(p); break;
     case MI_NOW: go_now(p); break;
     case MI_ADD: { int first, n = songs_of(p, top(p), top(p)->sel, &first); queue_and_say(p, first, n); break; }
+    case MI_LIKE: { int al = album_of_sel(p, top(p), top(p)->sel); if (al >= 0) go(p, S_SUGGEST, al, 0); break; }
     case MI_ALBUM: if (s >= 0) go(p, S_TRACKS, p->lib.songs[s].album, p->lib.songs[s].no - 1); break;
     case MI_CHECK: if (top(p)->type != S_SETTINGS) go(p, S_SETTINGS, 0, 0); break;
     case MI_STOP: p->last_note[0] = 0; sr_send(p->link, "stop"); break;
@@ -1892,6 +2084,14 @@ static int menu_hit(const app *p, int x, int y)          /* app.press of what is
     if (x >= W - MB_W - QB_W && y < TOP && queue_button(p)) return P_QUEUE;
     if (p->menu && x >= W - MN_W && y >= TOP && (y - TOP) / MN_ROW < p->menu_n) return P_ITEM + (y - TOP) / MN_ROW;
     return 0;
+}
+
+static void play_suggest_mix(app *p)
+{
+    int songs[24];
+    if (!p->sg || !p->nrec) return;
+    int ns = sr_suggest_playlist(p->sg, p->rec, p->nrec, songs, 24, 2, (unsigned)g80_now_ms(p->a));
+    if (ns > 0) play(p, songs, ns, 0, 0, 0);
 }
 
 static void open_sel(app *p)
@@ -1920,6 +2120,7 @@ static void open_sel(app *p)
         case M_SHUFFLE: if (l->nsongs) play(p, l->song_az, l->nsongs, (int)(g80_now_ms(p->a) * 7919u % (unsigned)l->nsongs), 1, 0); break;
         case M_SETTINGS: go(p, S_SETTINGS, 0, 0); break;
         case M_QUEUE: go_queue(p); break;
+        case M_SUGGEST: go(p, S_SUGGEST, -1, 0); break;
         }
         break;
     case S_SEARCH: {
@@ -1939,6 +2140,8 @@ static void open_sel(app *p)
     case S_FLOW: go(p, S_TRACKS, s->sel, 0); break;
     case S_ALBUMS: go(p, S_TRACKS, l->by_title[s->sel], 0); break;
     case S_NEW: go(p, S_TRACKS, l->by_new[s->sel], 0); break;
+    case S_SUGGEST: if (s->sel < p->nrec) go(p, S_TRACKS, p->rec[s->sel].album, 0); break;
+    case S_MOODS: go(p, S_SUGGEST, -100 - s->sel, 0); break;
     case S_ARTISTS: if (l->artists[s->sel].n == 1) go(p, S_TRACKS, album_of_artist(p, s->sel, 0), 0); else go(p, S_ARTIST, s->sel, 0); break;
     case S_ARTIST: go(p, S_TRACKS, album_of_artist(p, s->arg, s->sel), 0); break;
     case S_TRACKS: if (active(p) && cur_song(p) == l->albums[s->arg].first + s->sel) go_now(p); else play_album(p, s->arg, s->sel, 0); break;
@@ -2091,21 +2294,21 @@ static void on_key(g80_app *a, g80_key k, g80_keystate st, int n, void *ud)
         if (p->depth) leave(p); else { save(p); g80_back_unhandled(a); return; }
         break;
     case G80_KEY_JOG: if (t == S_SEARCH && p->kb_zone) kb_move(p, n); else if (zone) queue_move(p, n); else move(p, n); break;
-    case G80_KEY_UP: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, -1); else if (zone) queue_move(p, -1); else move(p, -1); break;
-    case G80_KEY_DOWN: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, 1); else if (zone) queue_move(p, 1); else move(p, 1); break;
+    case G80_KEY_UP: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, -1); else if (zone) queue_move(p, -1); else if (t == S_MOODS) move(p, -2); else move(p, -1); break;
+    case G80_KEY_DOWN: if (t == S_SEARCH && p->kb_zone) kb_dir(p, 0, 1); else if (zone) queue_move(p, 1); else if (t == S_MOODS) move(p, 2); else move(p, 1); break;
     case G80_KEY_PUSH: open_sel(p); break;
     case G80_KEY_RIGHT:
         if (t == S_NOW) now_press(p, B_NEXT);
-        else if (t == S_FLOW) move(p, 1);
+        else if (t == S_FLOW || t == S_MOODS) move(p, 1);
         else if (t == S_SEARCH && p->kb_zone) kb_dir(p, 1, 0);
         else if (t == S_SEARCH) { p->kb_zone = 1; g80_redraw(a); }
-        else if (t == S_TRACKS || t == S_SONGS) { int c = songs_of(p, top(p), top(p)->sel, &first); queue_songs(p, first, c); }
+        else if (t == S_TRACKS || t == S_SONGS || t == S_SUGGEST) { int c = songs_of(p, top(p), top(p)->sel, &first); queue_songs(p, first, c); }
         else if (t != S_CHECK && !zone) open_sel(p);
         break;
     case G80_KEY_LEFT:
         if (t == S_NOW) now_press(p, B_PREV);
         else if (zone) { p->qu_zone = 0; g80_redraw(a); }
-        else if (t == S_FLOW) move(p, -1);
+        else if (t == S_FLOW || t == S_MOODS) move(p, -1);
         else if (t == S_SEARCH && p->kb_zone) kb_dir(p, -1, 0);
         else if (t != S_CHECK && p->depth) leave(p);
         break;
@@ -2139,8 +2342,8 @@ static void glide(g80_app *a, void *ud)
 static int beside(const app *p)
 {
     int t = p->st[p->depth].type;
-    return t == S_NOW || t == S_CHECK || (t == S_SEARCH && p->down_x >= SR_LW) || (t == S_QUEUE && p->down_x >= QU_LW) ||
-        (t == S_TRACKS && p->down_x < 440 && p->down_y >= AL_Y);
+    return t == S_NOW || t == S_CHECK || t == S_MOODS || (t == S_SEARCH && p->down_x >= SR_LW) || (t == S_QUEUE && p->down_x >= QU_LW) ||
+        (t == S_TRACKS && p->down_x < 440 && p->down_y >= AL_Y) || (t == S_SUGGEST && p->down_x < 440 && p->down_y >= SG_MIX_Y);
 }
 
 static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
@@ -2166,6 +2369,8 @@ static void on_pointer(g80_app *a, g80_ptr kind, int x, int y, void *ud)
             else if (s->type == S_SEARCH) p->press = kb_hit(p, x, y);
             else if (s->type == S_QUEUE) p->press = qu_hit(p, x, y);
             else if (s->type == S_TRACKS) p->press = x < 440 && y >= AL_Y;
+            else if (s->type == S_SUGGEST) p->press = (x >= 32 && x < 408 && y >= SG_MIX_Y && y < SG_MIX_Y + SG_BH) ? 1 : (x >= 32 && x < 408 && y >= SG_MOOD_Y && y < SG_MOOD_Y + SG_BH) ? 2 : 0;
+            else if (s->type == S_MOODS) p->press = mood_hit(x, y);
             else for (int i = 0, n = check_buttons(p, b); i < n; i++) if (g80_button_hit(&b[i], x, y)) p->press = i + 1;
         }
         if (was != p->press) g80_redraw(a);
@@ -2241,6 +2446,12 @@ static void on_tap(g80_app *a, int x, int y, void *ud)
         if (b) queue_press(p, b - 1);
     } else if (s->type == S_TRACKS && x < 440) {
         if (y >= AL_Y) queue_songs(p, p->lib.albums[s->arg].first, p->lib.albums[s->arg].n);
+    } else if (s->type == S_SUGGEST && x < 440) {
+        if (x >= 32 && x < 408 && y >= SG_MIX_Y && y < SG_MIX_Y + SG_BH) play_suggest_mix(p);
+        else if (x >= 32 && x < 408 && y >= SG_MOOD_Y && y < SG_MOOD_Y + SG_BH) go(p, S_MOODS, 0, 0);
+    } else if (s->type == S_MOODS) {
+        int hit = mood_hit(x, y);
+        if (hit) { s->sel = hit - 1; open_sel(p); }
     } else if (y >= TOP && x >= list_x(s) && x < list_x(s) + list_w(s)) {
         int i = (int)((y - TOP + s->scroll) / ROW);
         int first;
@@ -2257,18 +2468,27 @@ static void on_tap(g80_app *a, int x, int y, void *ud)
 /* ---------------------------------------------------------------- what is kept */
 static void save(app *p)
 {
-    char f[600], b[3600], q[2200] = "", m[900] = "";      /* g80j_quote appends */
+    char f[600], b[4600], q[2200] = "", m[900] = "", rc[900] = "";      /* g80j_quote appends */
     int s = cur_song(p);
     if (s >= 0 && !p->ps.shuffle && p->ps.i < p->own && p->own == p->lib.albums[p->lib.songs[s].album].n) {
         snprintf(p->last_path, sizeof p->last_path, "%s", p->lib.songs[s].path);
         p->last_pos = pos_now(p);
     }
     g80j_quote(q, sizeof q, p->last_path);
+    if (p->nrecent > 0) {
+        int o = snprintf(rc, sizeof rc, ", \"recent\": [");
+        for (int i = 0; i < p->nrecent && o > 0 && o < (int)sizeof rc - 8; i++) {
+            if (i) { rc[o++] = ','; rc[o++] = ' '; rc[o] = 0; }
+            g80j_quote(rc, sizeof rc, p->recent[i]);
+            o = (int)strlen(rc);
+        }
+        if (o < (int)sizeof rc - 2) { rc[o++] = ']'; rc[o] = 0; }
+    }
     if (p->min == 1) {
         snprintf(m, sizeof m, ", \"screens\": \"%s\", \"search\": ", p->min_at);
         g80j_quote(m, sizeof m, p->min_q);
     }
-    int n = snprintf(b, sizeof b, "{\"ac3\": %d, \"dts\": %d, \"song\": %s, \"pos\": %.1f, \"resume\": %d%s}\n", p->routes[0], p->routes[1], q, p->last_pos, p->resume, m);
+    int n = snprintf(b, sizeof b, "{\"ac3\": %d, \"dts\": %d, \"song\": %s, \"pos\": %.1f, \"resume\": %d%s%s}\n", p->routes[0], p->routes[1], q, p->last_pos, p->resume, rc, m);
     if (n > 0 && n < (int)sizeof b && g80_save_path(p->a, "surround.json", f, sizeof f)) g80_write_atomic(f, b, (size_t)n);
 }
 
@@ -2283,6 +2503,11 @@ static void load(app *p)
     p->resume = g80j_getn(j, "resume", 1) != 0;
     const char *s = g80j_gets(j, "song", "");
     if (sr_lib_find(&p->lib, s, -1) >= 0) { snprintf(p->last_path, sizeof p->last_path, "%s", s); p->last_pos = g80j_getn(j, "pos", 0); }
+    const g80j *ra = g80j_get(j, "recent");
+    for (size_t i = 0; i < g80j_len(ra) && p->nrecent < 5; i++) {
+        const char *rf = g80j_str(g80j_at(ra, i), "");
+        if (rf[0]) snprintf(p->recent[p->nrecent++], sizeof p->recent[0], "%.127s", rf);
+    }
     snprintf(p->min_at, sizeof p->min_at, "%s", g80j_gets(j, "screens", ""));
     snprintf(p->min_q, sizeof p->min_q, "%s", g80j_gets(j, "search", ""));
     g80j_free(j);
@@ -2328,6 +2553,7 @@ int main(int argc, char **argv)
     p->ps.i = -1;
     p->fj.fd = -1;
     p->sk_to = p->len_of = -1;
+    p->rec_arg = -999;
     p->sk_id = (int)(time(NULL) & 0xffffff);                     /* the player may still name the last one of the screen before us */
     p->resume = 1;
     load(p);
@@ -2357,6 +2583,7 @@ int main(int argc, char **argv)
     bs_img_cache_free(p->dec);
     free(p->art); free(p->sr_hits); free(p->q); free(p->pend);
     sr_link_free(p->link);
+    sr_suggest_free(p->sg);
     sr_lib_free(&p->lib);
     return rc;
 }

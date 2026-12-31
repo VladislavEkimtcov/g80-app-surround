@@ -27,6 +27,9 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
   paused. It stops 3 seconds before the end, so turning never skips to the next song. A touch on the bar works, too.
 - **New** (main menu): the albums you put on the card last, newest first, 20 at most. An album leaves the list when 20 newer ones are there, or when the
   newest is more than 60 days younger; playing it, however often, changes nothing. What counts is when its folder was made on the card.
+- **Suggestions** (main menu, and **More Like This** in the side menu): picks albums and builds a smooth **Play Mix** from genre and vibe tags using
+  IDF-weighted soft tag similarity, era proximity, two-hop neighbor smoothing, and artist diversity. Includes 8 **Moods** (*Late Night Drive*, *Road Trip*,
+  *5.1 Showcase*, *Deep Groove*, *Heavy & Dark*, *Chill & Warm*, *Space & Trippy*, *Epic & Dramatic*). Works with legacy `genre`-only albums too.
 - **Minimize** goes back to Apps from any screen while the music plays on; Surround then opens again where you left it.
 - **Queue:** touch **+** beside a song (in an album, Songs or Search) or **Add Album** under a cover; with the dial, tilt right on a song, or MENU, "Add to
   Queue" for whatever is selected. Queued songs play after the current one, then the album goes on. The tick takes a song out again. The button in the
@@ -41,11 +44,13 @@ USB stick, plug it into the car. It needs the Apps launcher 1.11.0 or later, whi
 | File | |
 |---|---|
 | `NN Title.ac3` / `.dts` | 48 kHz, constant bit rate (DTS: 512 samples a frame, up to 1509 kbit/s) |
-| `album.json` | `{"artist", "album", "year", "genre", "tracks": [{"title", "file", "secs"}]}`; without it the file names are used |
+| `album.json` | `{"artist", "album", "year", "genre", "genres": [...], "vibes": [...], "tracks": [{"title", "file", "secs"}]}`; without it the file names are used |
+| `tags.json` *(in `Surround/`)* | optional sidecar `{"albums": {"Artist - Album": {"genres": [...], "vibes": [...]}}}` filling missing tags without rewriting `album.json` |
 | `cover.jpg`, `thumb.jpg` | 400 x 400 and 80 x 80, baseline JPEG |
 | `flow.bin` | the cover turned for Cover Flow, made on the computer (`tools/flow_card.py CARD` for a card that lacks them). Without it the app makes the pictures itself, slowly |
 
 `tools/surround_pack.py` makes such folders from unprotected DVD-Video images of music discs you own (it does not remove copy protection). An hour is about 200 MB at 448 kbit/s.
+`tools/surround_tags.py` validates genre/vibe tag catalogs, applies them to `Surround/` (`--mode sidecar`, `album`, or `both`), and previews matches.
 
 ## How it works
 

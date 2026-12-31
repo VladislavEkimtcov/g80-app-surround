@@ -10,7 +10,7 @@ G80_PLATFORM="${G80_PLATFORM:-$D/../g80-platform}"
 source "$G80_PLATFORM/tools/toolchain.sh"
 SDK="$G80_PLATFORM/sdk/c"
 APP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$D/app.json")"
-SRCS=(surround sr_lib sr_link sr_flow sr_put bs_jpeg)
+SRCS=(surround sr_lib sr_suggest sr_link sr_flow sr_put bs_jpeg)
 what="${1:-target}"
 
 build_target() {
@@ -49,6 +49,8 @@ build_host() {
 build_tests() {   # small programs for test.sh
     # shellcheck disable=SC2046
     hcc -I"$D" -o "$D/build/host/$APP/t_search" "$D/tests/t_search.c" "$D/sr_lib.c" $("$SDK/flags.sh" host-cflags) $("$SDK/flags.sh" host-libs)
+    # shellcheck disable=SC2046
+    hcc -I"$D" -o "$D/build/host/$APP/t_suggest" "$D/tests/t_suggest.c" "$D/sr_lib.c" "$D/sr_suggest.c" $("$SDK/flags.sh" host-cflags) $("$SDK/flags.sh" host-libs)
 }
 
 build_flowgen() {   # tools/flowgen.c for the converter: on any computer, optimised

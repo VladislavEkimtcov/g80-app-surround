@@ -25,6 +25,129 @@ static char *join(const char *a, const char *b)
     return s;
 }
 
+static void norm_str(const char *src, char *dst, size_t cap);
+
+/* Normalize a genre/vibe tag to lowercase ASCII slug ("Prog Rock" -> "prog-rock", "R&B" -> "rnb"). */
+static void norm_tag(const char *src, char *dst, size_t cap)
+{
+    size_t o = 0;
+    int dash = 0;
+    if (!cap) return;
+    dst[0] = 0;
+    if (!src) return;
+    for (const unsigned char *p = (const unsigned char *)src; *p && o + 1 < cap; p++) {
+        unsigned char c = *p;
+        if (c == '&') {
+            if (o + 1 < cap) { dst[o++] = 'n'; dash = 0; }
+            continue;
+        }
+        if (isalnum(c)) {
+            if (dash && o > 0 && o + 1 < cap) { dst[o++] = '-'; dash = 0; }
+            if (o + 1 < cap) dst[o++] = (char)tolower(c);
+        } else if (c == ' ' || c == '-' || c == '_' || c == '/') {
+            if (o > 0) dash = 1;
+        }
+    }
+    while (o > 0 && dst[o - 1] == '-') o--;
+    dst[o] = 0;
+}
+
+static void tag_add(char ***arr, int *n, const char *raw)
+{
+    char slug[48];
+    if (*n >= SR_MAX_TAGS) return;
+    norm_tag(raw, slug, sizeof slug);
+    if (!slug[0]) return;
+    for (int i = 0; i < *n; i++) if (!strcmp((*arr)[i], slug)) return;
+    char **m = realloc(*arr, sizeof *m * (size_t)(*n + 1));
+    if (!m) return;
+    *arr = m;
+    char *cp = strdup(slug);
+    if (!cp) return;
+    (*arr)[(*n)++] = cp;
+}
+
+static void tags_from_json(const g80j *a, char ***arr, int *n)
+{
+    if (g80j_kind(a) != G80J_ARR) return;
+    size_t len = g80j_len(a);
+    for (size_t i = 0; i < len && *n < SR_MAX_TAGS; i++) {
+        const char *s = g80j_str(g80j_at(a, i), NULL);
+        if (s && s[0]) tag_add(arr, n, s);
+    }
+}
+
+static void tags_from_legacy_genre(const char *genre, char ***arr, int *n)
+{
+    if (!genre || !genre[0]) return;
+    char buf[160];
+    snprintf(buf, sizeof buf, "%s", genre);
+    char *p = buf;
+    while (*p && *n < SR_MAX_TAGS) {
+        while (*p == ' ' || *p == ',' || *p == '/' || *p == ';') p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && *p != ',' && *p != '/' && *p != ';') p++;
+        if (*p) *p++ = 0;
+        char slug[48];
+        norm_tag(start, slug, sizeof slug);
+        if (!slug[0]) continue;
+        if (!strcmp(slug, "alternative")) tag_add(arr, n, "alt-rock");
+        else if (!strcmp(slug, "metal")) tag_add(arr, n, "heavy-metal");
+        else if (!strcmp(slug, "rap")) tag_add(arr, n, "hip-hop");
+        else if (!strcmp(slug, "r-b")) tag_add(arr, n, "rnb");
+        else tag_add(arr, n, slug);
+    }
+}
+
+static void free_tags(char **arr, int n)
+{
+    for (int i = 0; i < n; i++) free(arr[i]);
+    free(arr);
+}
+
+static int tag_entry_matches(const char *key_name, const g80j *entry, const char *folder_norm, const char *aa_norm)
+{
+    char kn[256];
+    norm_str(key_name, kn, sizeof kn);
+    if (kn[0] && (!strcmp(kn, folder_norm) || !strcmp(kn, aa_norm))) return 1;
+    const g80j *al = g80j_get(entry, "aliases");
+    if (g80j_kind(al) == G80J_ARR) {
+        size_t len = g80j_len(al);
+        for (size_t i = 0; i < len; i++) {
+            const char *s = g80j_str(g80j_at(al, i), NULL);
+            if (!s) continue;
+            norm_str(s, kn, sizeof kn);
+            if (kn[0] && (!strcmp(kn, folder_norm) || !strcmp(kn, aa_norm))) return 1;
+        }
+    }
+    return 0;
+}
+
+static void apply_tags_overlay(sr_album *a, const g80j *tags_map)
+{
+    if (!tags_map || g80j_kind(tags_map) != G80J_OBJ) return;
+    char aa_raw[520], fn[256], aan[256];
+    snprintf(aa_raw, sizeof aa_raw, "%s - %s", a->artist ? a->artist : "", a->title ? a->title : "");
+    norm_str(a->folder, fn, sizeof fn);
+    norm_str(aa_raw, aan, sizeof aan);
+    size_t len = g80j_len(tags_map);
+    for (size_t i = 0; i < len; i++) {
+        const char *k = g80j_key_at(tags_map, i);
+        const g80j *e = g80j_get(tags_map, k);
+        if (!k || g80j_kind(e) != G80J_OBJ) continue;
+        if (!tag_entry_matches(k, e, fn, aan)) continue;
+        if (!a->ngenres) tags_from_json(g80j_get(e, "genres"), &a->genres, &a->ngenres);
+        if (!a->nvibes) tags_from_json(g80j_get(e, "vibes"), &a->vibes, &a->nvibes);
+        if (!a->year) a->year = (int)g80j_getn(e, "year", 0);
+        if (!a->genre || !a->genre[0]) {
+            const char *g = g80j_gets(e, "genre", "");
+            if (g[0]) { free(a->genre); a->genre = strdup(g); }
+        }
+        break;
+    }
+}
+
 /* "The Doors" sorts under D */
 static const char *key(const char *s)
 {
@@ -108,10 +231,14 @@ static void clean(char *t, size_t max)
     free(in);
 }
 
-static int load_album(raw_album *r, const char *dir, const char *folder)
+static int load_album(raw_album *r, const char *dir, const char *folder, const g80j *tags_map)
 {
     memset(r, 0, sizeof *r);
     r->a.dir = strdup(dir);
+    char fbuf[256];
+    snprintf(fbuf, sizeof fbuf, "%.255s", folder);
+    clean(fbuf, sizeof fbuf);
+    r->a.folder = strdup(fbuf);
     char *p = join(dir, "album.json"), *txt = NULL;
     size_t len = 0;
     if (p) txt = g80_read_file(p, 1 << 20, &len);
@@ -135,7 +262,16 @@ static int load_album(raw_album *r, const char *dir, const char *folder)
     r->a.title = strdup(g80j_gets(j, "album", title));
     r->a.genre = strdup(g80j_gets(j, "genre", ""));
     r->a.year = (int)g80j_getn(j, "year", 0);
+    tags_from_json(g80j_get(j, "genres"), &r->a.genres, &r->a.ngenres);
+    tags_from_json(g80j_get(j, "vibes"), &r->a.vibes, &r->a.nvibes);
     g80j_free(j);
+    apply_tags_overlay(&r->a, tags_map);
+    if (!r->a.ngenres && r->a.genre && r->a.genre[0])
+        tags_from_legacy_genre(r->a.genre, &r->a.genres, &r->a.ngenres);
+    if ((!r->a.genre || !r->a.genre[0]) && r->a.ngenres > 0) {
+        free(r->a.genre);
+        r->a.genre = strdup(r->a.genres[0]);
+    }
     if (!r->a.n) {
         DIR *d = opendir(dir);
         char **names = NULL;
@@ -170,7 +306,22 @@ static long long added(const struct stat *st)
 static void free_raw(raw_album *r)
 {
     for (int i = 0; i < r->a.n; i++) { free(r->s[i].title); free(r->s[i].path); }
-    free(r->s); free(r->a.dir); free(r->a.title); free(r->a.artist); free(r->a.genre);
+    free(r->s); free(r->a.dir); free(r->a.folder); free(r->a.title); free(r->a.artist); free(r->a.genre);
+    free_tags(r->a.genres, r->a.ngenres);
+    free_tags(r->a.vibes, r->a.nvibes);
+}
+
+static g80j *load_root_tags(const char *root)
+{
+    char *p = join(root, "tags.json");
+    if (!p) return NULL;
+    size_t len = 0;
+    char *txt = g80_read_file(p, 1 << 20, &len);
+    free(p);
+    if (!txt) return NULL;
+    g80j *j = g80j_parse(txt, len, NULL, 0);
+    free(txt);
+    return j;
 }
 
 void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
@@ -187,6 +338,9 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
         for (int i = 0; i < nseen; i++) dup |= seen[i].d == st.st_dev && seen[i].i == st.st_ino;
         if (dup || nseen == 16) continue;
         seen[nseen].d = st.st_dev; seen[nseen++].i = st.st_ino;
+        g80j *troot = load_root_tags(roots[k]);
+        const g80j *tmap = g80j_get(troot, "albums");
+        if (!tmap || g80j_kind(tmap) != G80J_OBJ) tmap = troot;
         DIR *d = opendir(roots[k]);
         for (struct dirent *e; d && (e = readdir(d)) && n < MAX_ALBUMS && total < MAX_SONGS;) {
             if (e->d_name[0] == '.') continue;
@@ -195,13 +349,14 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
                 raw_album *m = realloc(raw, sizeof *m * (size_t)(n + 1));
                 if (m) {
                     raw = m;
-                    if (load_album(&raw[n], p, e->d_name)) { raw[n].a.added = added(&st); total += raw[n++].a.n; }
+                    if (load_album(&raw[n], p, e->d_name, tmap)) { raw[n].a.added = added(&st); total += raw[n++].a.n; }
                     else free_raw(&raw[n]);
                 }
             }
             free(p);
         }
         if (d) closedir(d);
+        g80j_free(troot);
     }
     if (n) qsort(raw, (size_t)n, sizeof *raw, cmp_album);          /* sr_album is the first member */
     l->albums = calloc((size_t)n + 1, sizeof *l->albums);
@@ -235,7 +390,12 @@ void sr_lib_load(sr_lib *l, const char *const *roots, int nroots)
 void sr_lib_free(sr_lib *l)
 {
     for (int i = 0; i < l->nsongs; i++) { free(l->songs[i].title); free(l->songs[i].path); }
-    for (int i = 0; i < l->nalbums; i++) { free(l->albums[i].dir); free(l->albums[i].title); free(l->albums[i].artist); free(l->albums[i].genre); }
+    for (int i = 0; i < l->nalbums; i++) {
+        free(l->albums[i].dir); free(l->albums[i].folder); free(l->albums[i].title);
+        free(l->albums[i].artist); free(l->albums[i].genre);
+        free_tags(l->albums[i].genres, l->albums[i].ngenres);
+        free_tags(l->albums[i].vibes, l->albums[i].nvibes);
+    }
     free(l->albums); free(l->songs); free(l->artists); free(l->by_title); free(l->by_new); free(l->song_az);
     memset(l, 0, sizeof *l);
 }
@@ -244,6 +404,14 @@ int sr_lib_find(const sr_lib *l, const char *path, int hint)
 {
     if (hint >= 0 && hint < l->nsongs && !strcmp(l->songs[hint].path, path)) return hint;
     for (int i = 0; i < l->nsongs; i++) if (!strcmp(l->songs[i].path, path)) return i;
+    return -1;
+}
+
+int sr_lib_find_album_folder(const sr_lib *l, const char *folder)
+{
+    if (!folder || !folder[0]) return -1;
+    for (int i = 0; i < l->nalbums; i++)
+        if (l->albums[i].folder && !strcasecmp(l->albums[i].folder, folder)) return i;
     return -1;
 }
 
@@ -369,8 +537,13 @@ int sr_lib_search(const sr_lib *l, const char *query, sr_hit *out, int max)
     for (int i = 0; i < l->nalbums && n < max; i++) {
         const sr_album *a = &l->albums[i];
         norm_str(a->title, t, sizeof t);
-        if (a->year) snprintf(raw, sizeof raw, "%s %s %s %d", a->title, a->artist, a->genre, a->year);
-        else snprintf(raw, sizeof raw, "%s %s %s", a->title, a->artist, a->genre);
+        int pos = 0;
+        if (a->year) pos = snprintf(raw, sizeof raw, "%s %s %s %d", a->title, a->artist, a->genre, a->year);
+        else pos = snprintf(raw, sizeof raw, "%s %s %s", a->title, a->artist, a->genre);
+        for (int g = 0; g < a->ngenres && pos > 0 && pos < (int)sizeof raw - 2; g++)
+            pos += snprintf(raw + pos, sizeof raw - (size_t)pos, " %s", a->genres[g]);
+        for (int v = 0; v < a->nvibes && pos > 0 && pos < (int)sizeof raw - 2; v++)
+            pos += snprintf(raw + pos, sizeof raw - (size_t)pos, " %s", a->vibes[v]);
         norm_str(raw, hay, sizeof hay);
         if (all_toks(hay, toks, ntoks)) {
             int k = match_pos(t, qn);

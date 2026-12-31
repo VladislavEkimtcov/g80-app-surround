@@ -1,10 +1,19 @@
-/* sr_lib.h: the music on the card. <medium>/Surround/<folder>/ = one album: album.json (names, years, times), cover.jpg,
- * thumb.jpg and the songs (*.ac3, *.dts). Without album.json the file names are used. */
+/* sr_lib.h: the music on the card. <medium>/Surround/<folder>/ = one album: album.json (names, years, times, genres,
+ * vibes), cover.jpg, thumb.jpg and the songs (*.ac3, *.dts). Without album.json the file names are used. An optional
+ * <medium>/Surround/tags.json can supply genres, vibes, and missing year/genre for albums without them in album.json. */
 #ifndef SR_LIB_H
 #define SR_LIB_H
 
+#define SR_MAX_TAGS 12
+
 typedef struct { char *title, *path; double secs; int album, no; } sr_song;
-typedef struct { char *dir, *title, *artist, *genre; int year, first, n, by; long long added; } sr_album; /* by: index into artists; added: when its folder was put on the card */
+typedef struct {
+    char *dir, *folder, *title, *artist, *genre;
+    char **genres; int ngenres;        /* canonical lowercase hyphenated genre tags */
+    char **vibes; int nvibes;          /* canonical lowercase hyphenated vibe tags */
+    int year, first, n, by;
+    long long added;                   /* when its folder was put on the card */
+} sr_album; /* by: index into artists */
 typedef struct { char *name; int n; } sr_artist;
 
 typedef struct {
@@ -26,6 +35,7 @@ enum { SR_HIT_ARTIST = 0, SR_HIT_ALBUM = 1, SR_HIT_SONG = 2 };
 void sr_lib_load(sr_lib *l, const char *const *roots, int nroots);
 void sr_lib_free(sr_lib *l);
 int  sr_lib_find(const sr_lib *l, const char *path, int hint);   /* song index or -1 */
+int  sr_lib_find_album_folder(const sr_lib *l, const char *folder); /* album index or -1 */
 int  sr_lib_search(const sr_lib *l, const char *query, sr_hit *out, int max);
 int  sr_is_dts(const char *path);
 #endif

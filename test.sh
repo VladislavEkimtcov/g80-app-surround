@@ -375,7 +375,7 @@ expect-title menu 7 of 8
 key push press
 wait 300
 key menu press
-expect-title menu 0 of 7
+expect-title menu 0 of 8
 tap 300 300
 key back press
 key back press
@@ -394,7 +394,7 @@ key jog press 3
 key push press
 expect-title tracks 0
 key menu press
-expect-title menu 0 of 5
+expect-title menu 0 of 6
 shot 45_minimize
 key push press
 S
@@ -513,7 +513,7 @@ key jog press 3
 key push press
 key jog press 1
 key menu press
-expect-title menu 0 of 5
+expect-title menu 0 of 6
 key jog press 2
 wait 100
 shot 56_menu_add
@@ -546,7 +546,7 @@ key right press
 wait 200
 shot 59_songs_added
 key menu press
-expect-title menu 0 of 7
+expect-title menu 0 of 8
 key back press
 tap 300 600
 wait 300
@@ -634,6 +634,60 @@ key back press
 S
 for i in $(seq 10 40); do fresh "E - Later $i" "2019031100$i"; done
 "$B/t_search" "$N" --new > "$T/new.txt"; [ "$(wc -l < "$T/new.txt" | tr -d ' ') $(head -1 "$T/new.txt") $(tail -1 "$T/new.txt")" = "20 Later 40 Later 21" ] || fail "New: the last 20: $(cat "$T/new.txt")"
+echo "== suggestions: genres, vibes, sidecar tags.json, MMR diversity, moods, UI"
+S="$T/sug"; mkdir -p "$S"
+salbum() {
+    mkdir -p "$S/$1"
+    echo x > "$S/$1/01 Opening.ac3"; echo x > "$S/$1/02 Finale.ac3"
+    [ -n "${2:-}" ] && printf '%s\n' "$2" > "$S/$1/album.json"
+}
+salbum "Band A - Cosmic Voyage" '{"artist":"Band A","album":"Cosmic Voyage","year":1975,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","epic","cinematic"]}'
+salbum "Band B - Orbit Echo"    '{"artist":"Band B","album":"Orbit Echo","year":1974,"genre":"Rock","genres":["prog-rock","space-rock","art-rock"],"vibes":["spatial","atmospheric","hypnotic","cinematic"]}'
+salbum "Band B - Orbit Two"     '{"artist":"Band B","album":"Orbit Two","year":1976,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","epic"]}'
+salbum "Band B - Orbit Three"   '{"artist":"Band B","album":"Orbit Three","year":1977,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","cinematic"]}'
+salbum "Band C - Night Trio"    '{"artist":"Band C","album":"Night Trio","year":1969,"genre":"Jazz","genres":["modal-jazz","jazz-fusion"],"vibes":["nocturnal","moody","smooth","virtuosic"]}'
+salbum "Band D - Iron Hammer"   '{"artist":"Band D","album":"Iron Hammer","year":1981,"genre":"Metal","genres":["heavy-metal","hard-rock"],"vibes":["dark","heavy","raw","rebellious"]}'
+salbum "Band E - Velvet Rain"   '{"artist":"Band E","album":"Velvet Rain","year":1985,"tracks":[{"title":"Rain","file":"01 Opening.ac3","secs":210}]}'
+salbum "Band F - Old Tape"      '{"artist":"Band F","album":"Old Tape","year":1972,"genre":"Rock"}'
+printf '{"albums":{"Band E - Velvet Rain":{"genres":["sophisti-pop","synth-pop"],"vibes":["nocturnal","atmospheric","smooth","late-rain-drive"]}}}\n' > "$S/tags.json"
+"$B/t_suggest" "$S" || fail "suggestions"
+rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1, "recent": ["Band A - Cosmic Voyage"]}' > "$T/data/surround.json"
+L="$S"; run g <<'S'
+parked 1
+key jog press 7
+wait 100
+shot 80_main_suggest
+key push press
+expect-title suggest 0
+wait 200
+shot 81_suggest_for_you
+tap 220 555
+expect-title moods 0
+wait 200
+shot 82_moods
+tap 300 150
+expect-title suggest 0
+wait 200
+shot 83_suggest_mood
+key back press
+key back press
+key back press
+key jog press -9
+key jog press 3
+key push press
+key jog press 1
+key menu press
+expect-title menu 0 of 6
+shot 84_menu_like
+key jog press 3
+key push press
+expect-title suggest 0
+wait 200
+shot 85_suggest_like
+key back press
+key back press
+key back press
+S
 echo "== no music"
 L="$T/none"; run c <<'S'
 parked 1
