@@ -1,11 +1,13 @@
 /* sr_suggest.c: see sr_suggest.h */
 #include "sr_suggest.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 /* ---------------------------------------------------------------- canonical taxonomy */
 static const char *const GENRES[] = {
@@ -202,6 +204,21 @@ const char *sr_genre_name(int idx) { return idx >= 0 && idx < N_GENRES ? GENRES[
 int sr_vibe_count(void) { return N_VIBES; }
 const char *sr_vibe_name(int idx) { return idx >= 0 && idx < N_VIBES ? VIBES[idx] : NULL; }
 
+const char *sr_tag_label(const char *slug, char *buf, int cap)
+{
+    static const char *const ODD[][2] = { { "rnb", "R&B" }, { "hip-hop", "Hip-Hop" }, { "trip-hop", "Trip-Hop" }, { "post-punk", "Post-Punk" },
+        { "synth-pop", "Synth-Pop" }, { "sophisti-pop", "Sophisti-Pop" }, { "nu-disco", "Nu-Disco" }, { "laid-back", "Laid-Back" }, { "high-energy", "High-Energy" }, { "alt-rock", "Alternative Rock" } };
+    for (size_t i = 0; i < sizeof ODD / sizeof *ODD; i++) if (!strcmp(slug, ODD[i][0])) { snprintf(buf, (size_t)cap, "%s", ODD[i][1]); return buf; }
+    int n = 0, up = 1;
+    for (; *slug && n < cap - 1; slug++) {
+        char c = *slug == '-' ? ' ' : *slug;
+        buf[n++] = up && c >= 'a' && c <= 'z' ? (char)(c - 32) : c;
+        up = c == ' ';
+    }
+    if (cap > 0) buf[n] = 0;
+    return buf;
+}
+
 /* ---------------------------------------------------------------- affinity matrices */
 static float G_SIM[N_GENRES * N_GENRES];
 static float V_SIM[N_VIBES * N_VIBES];
@@ -272,6 +289,7 @@ typedef struct { char *name; int df; float idf; } custom_tag;
 
 struct sr_suggest {
     const sr_lib *lib;
+    const sr_taste *taste;
     int n;
     float g_idf[N_GENRES];
     float v_idf[N_VIBES];
@@ -342,6 +360,10 @@ static float direct_sim(const sr_suggest *sg, int a, int b)
     if (gs >= 0) { sum += 0.43f * gs; wsum += 0.43f; }
     if (vs >= 0) { sum += 0.45f * vs; wsum += 0.45f; }
     if (es >= 0) { sum += 0.12f * es; wsum += 0.12f; }
+    if (gs < 0 && vs < 0) {                     /* a card without tags: the same artist at least */
+        const char *by = sg->lib->albums[a].artist;
+        if (sg->lib->albums[a].by == sg->lib->albums[b].by && strcasecmp(by, "Unknown artist") && strcasecmp(by, "Various Artists")) return 0.6f;
+    }
     if (wsum <= 0) return 0.0f;
     float s = sum / wsum;
     /* Gently prefer richly tagged comparisons over genre-only/untagged fallbacks. */
@@ -440,12 +462,13 @@ sr_suggest *sr_suggest_new(const sr_lib *lib)
     }
 
     /* Build sparse top-K direct similarity neighborhoods for two-hop smoothing. */
-    for (int i = 0; i < sg->n; i++) {
-        for (int j = 0; j < sg->n; j++) {
-            if (i == j) continue;
+    for (int i = 0; i < sg->n; i++)
+        for (int j = i + 1; j < sg->n; j++) {
             float w = direct_sim(sg, i, j);
             insert_nbr(&sg->items[i], j, w);
+            insert_nbr(&sg->items[j], i, w);
         }
+    for (int i = 0; i < sg->n; i++) {
         float ns = 0;
         for (int k = 0; k < sg->items[i].nnb; k++) ns += sg->items[i].nb[k].w * sg->items[i].nb[k].w;
         sg->items[i].nb_norm = sqrtf(ns);
@@ -515,50 +538,81 @@ static void explain_tags(char *out, size_t cap, const item_vec *cand, const tag_
                          const tag_ref *sg_v, int nsv, int year)
 {
     const char *gp[2], *vp[2];
+    char lb[48];
     int ng = 0, nv = 0, used = 0;
     out[0] = 0;
     if (nsg > 0) top_matches(cand->g, cand->ng, sg_g, nsg, G_SIM, N_GENRES, gp, 1, &ng);
     if (nsv > 0) top_matches(cand->v, cand->nv, sg_v, nsv, V_SIM, N_VIBES, vp, 2, &nv);
-    for (int i = 0; i < ng; i++) append_tag(out, cap, &used, gp[i], 0);
-    for (int i = 0; i < nv; i++) append_tag(out, cap, &used, vp[i], i == 0 && ng > 0);
-    if (!used && cand->ng > 0) append_tag(out, cap, &used, cand->g[0].raw, 0);
-    if (!used && cand->nv > 0) append_tag(out, cap, &used, cand->v[0].raw, 0);
+    for (int i = 0; i < ng; i++) append_tag(out, cap, &used, sr_tag_label(gp[i], lb, sizeof lb), 0);
+    for (int i = 0; i < nv; i++) append_tag(out, cap, &used, sr_tag_label(vp[i], lb, sizeof lb), i == 0 && ng > 0);
+    if (!used && cand->ng > 0) append_tag(out, cap, &used, sr_tag_label(cand->g[0].raw, lb, sizeof lb), 0);
+    if (!used && cand->nv > 0) append_tag(out, cap, &used, sr_tag_label(cand->v[0].raw, lb, sizeof lb), 0);
     if (!used && year > 0) snprintf(out, cap, "%ds", (year / 10) * 10);
 }
 
+/* ---------------------------------------------------------------- what was listened to */
+#define FRESH_SONGS 40.0f       /* an album heard so many songs ago counts a third of one heard just now */
+
+void sr_suggest_taste(sr_suggest *sg, const sr_taste *t) { if (sg) sg->taste = t; }
+
+static int never(const sr_suggest *sg, int i) { return sg->taste && sg->taste->never[i]; }
+
+/* 0 .. 1: how lately the album was heard */
+static float lately(const sr_suggest *sg, int i)
+{
+    const sr_taste *t = sg->taste;
+    return t && t->heard[i] ? expf(-(float)(t->seq - t->last[i]) / FRESH_SONGS) : 0.0f;
+}
+
+static float by_taste(const sr_suggest *sg, int i, float rel, int fresh)
+{
+    const sr_taste *t = sg->taste;
+    if (!t || rel <= 0) return rel;
+    rel -= 0.22f * (float)t->passed[i] / (float)(t->heard[i] + t->passed[i] + 2);
+    if (fresh) rel -= 0.14f * lately(sg, i);
+    return rel > 0.02f ? rel : 0.02f;           /* last, but not gone: only "never" is that */
+}
+
 /* ---------------------------------------------------------------- MMR re-ranker */
-static int mmr_select(const sr_suggest *sg, const float *rel, const uint8_t *skip,
-                      int seed_artist, float lambda, float rep1, float rep2,
+static int mmr_select(const sr_suggest *sg, const float *rel_in, const uint8_t *skip,
+                      int seed_artist, float lambda, float rep1, float rep2, int fresh,
                       const char **reasons, sr_rec *out, int max)
 {
     if (!sg || !out || max <= 0 || sg->n <= 0) return 0;
     uint8_t *picked = calloc((size_t)sg->n, 1);
     int *artist_cnt = calloc((size_t)sg->lib->nartists + 1, sizeof(int));
+    float *max_sim = calloc((size_t)sg->n, sizeof(float));      /* to what is picked already */
+    float *rel = malloc((size_t)sg->n * sizeof(float));
     int nout = 0;
-    if (!picked || !artist_cnt) { free(picked); free(artist_cnt); return 0; }
+    if (!picked || !artist_cnt || !max_sim || !rel) { free(picked); free(artist_cnt); free(max_sim); free(rel); return 0; }
+    for (int i = 0; i < sg->n; i++) {
+        rel[i] = by_taste(sg, i, rel_in[i], fresh);
+        picked[i] = (skip && skip[i]) || never(sg, i) || rel_in[i] <= 0.01f;
+    }
 
     while (nout < max) {
         int best = -1;
         float best_mmr = -1e9f;
         for (int i = 0; i < sg->n; i++) {
-            if (picked[i] || (skip && skip[i])) continue;
-            float max_sim = 0;
-            for (int k = 0; k < nout; k++) {
-                float d = direct_sim(sg, i, out[k].album);
-                if (d > max_sim) max_sim = d;
-            }
+            if (picked[i]) continue;
             int by = sg->lib->albums[i].by;
             int ac = artist_cnt[by];
             float apen = ac == 0 ? 0.0f : ac == 1 ? rep1 : rep2;
             if (seed_artist >= 0 && by == seed_artist && ac == 0 && nout < 2) apen += 0.05f;
-            float sc = lambda * rel[i] - (1.0f - lambda) * max_sim - apen;
+            float sc = lambda * rel[i] - (1.0f - lambda) * max_sim[i] - apen;
             if (sc > best_mmr) { best_mmr = sc; best = i; }
         }
-        if (best < 0 || rel[best] <= 0.01f) break;
+        if (best < 0) break;
         picked[best] = 1;
         artist_cnt[sg->lib->albums[best].by]++;
+        for (int i = 0; i < sg->n; i++) {
+            if (picked[i]) continue;
+            float d = direct_sim(sg, i, best);
+            if (d > max_sim[i]) max_sim[i] = d;
+        }
         out[nout].album = best;
         out[nout].raw = rel[best];
+        out[nout].seed = -1;
         int pct = (int)(rel[best] * 100.0f + 0.5f);
         out[nout].score = pct > 100 ? 100 : pct < 0 ? 0 : pct;
         if (reasons && reasons[best]) snprintf(out[nout].reason, sizeof out[nout].reason, "%s", reasons[best]);
@@ -567,6 +621,8 @@ static int mmr_select(const sr_suggest *sg, const float *rel, const uint8_t *ski
     }
     free(picked);
     free(artist_cnt);
+    free(max_sim);
+    free(rel);
     return nout;
 }
 
@@ -587,20 +643,22 @@ int sr_suggest_similar(const sr_suggest *sg, int seed, sr_rec *out, int max)
         explain_tags(rbuf[i], sizeof rbuf[i], &sg->items[i], sv->g, sv->ng, sv->v, sv->nv, sg->lib->albums[i].year);
         rptrs[i] = rbuf[i];
     }
-    int n = mmr_select(sg, rel, skip, sg->lib->albums[seed].by, 0.82f, 0.24f, 0.42f, rptrs, out, max);
+    int n = mmr_select(sg, rel, skip, sg->lib->albums[seed].by, 0.82f, 0.24f, 0.42f, 0, rptrs, out, max);
+    for (int k = 0; k < n; k++) out[k].seed = seed;
     free(rel); free(skip); free(rbuf); free(rptrs);
     return n;
 }
 
-int sr_suggest_mix(const sr_suggest *sg, const int *seeds, const float *weights, int nseeds, sr_rec *out, int max)
+int sr_suggest_mix(const sr_suggest *sg, const int *seeds, const float *weights, int nseeds, int fresh, sr_rec *out, int max)
 {
     if (!sg || !seeds || nseeds <= 0 || !out || max <= 0) return 0;
-    if (nseeds == 1) return sr_suggest_similar(sg, seeds[0], out, max);
+    if (nseeds == 1 && !fresh) return sr_suggest_similar(sg, seeds[0], out, max);
     float *rel = calloc((size_t)sg->n, sizeof(float));
     uint8_t *skip = calloc((size_t)sg->n, 1);
     char (*rbuf)[80] = calloc((size_t)sg->n, sizeof *rbuf);
     const char **rptrs = calloc((size_t)sg->n, sizeof *rptrs);
-    if (!rel || !skip || !rbuf || !rptrs) { free(rel); free(skip); free(rbuf); free(rptrs); return 0; }
+    int *of = malloc((size_t)sg->n * sizeof(int));              /* the seed each album is nearest to */
+    if (!rel || !skip || !rbuf || !rptrs || !of) { free(rel); free(skip); free(rbuf); free(rptrs); free(of); return 0; }
 
     float wsum = 0;
     for (int k = 0; k < nseeds; k++) {
@@ -608,9 +666,10 @@ int sr_suggest_mix(const sr_suggest *sg, const int *seeds, const float *weights,
         skip[seeds[k]] = 1;
         wsum += weights ? (weights[k] > 0 ? weights[k] : 0) : 1.0f;
     }
-    if (wsum <= 0) { free(rel); free(skip); free(rbuf); free(rptrs); return 0; }
+    if (wsum <= 0) { free(rel); free(skip); free(rbuf); free(rptrs); free(of); return 0; }
 
     for (int i = 0; i < sg->n; i++) {
+        of[i] = -1;
         if (skip[i]) continue;
         float acc = 0, mx = 0;
         int best_seed = -1;
@@ -624,15 +683,98 @@ int sr_suggest_mix(const sr_suggest *sg, const int *seeds, const float *weights,
         }
         /* Max-biased blend avoids averaging two distinct tastes into bland middle ground. */
         rel[i] = 0.65f * (acc / wsum) + 0.35f * mx;
+        of[i] = best_seed;
         if (best_seed >= 0) {
             const item_vec *sv = &sg->items[best_seed];
             explain_tags(rbuf[i], sizeof rbuf[i], &sg->items[i], sv->g, sv->ng, sv->v, sv->nv, sg->lib->albums[i].year);
             rptrs[i] = rbuf[i];
         }
     }
-    int n = mmr_select(sg, rel, skip, -1, 0.78f, 0.18f, 0.38f, rptrs, out, max);
+    int n = mmr_select(sg, rel, skip, -1, 0.78f, 0.18f, 0.38f, fresh, rptrs, out, max);
+    for (int k = 0; k < n; k++) out[k].seed = of[out[k].album];
+    free(rel); free(skip); free(rbuf); free(rptrs); free(of);
+    return n;
+}
+
+#define SEEDS 6
+int sr_suggest_for_you(const sr_suggest *sg, int now, sr_rec *out, int max)
+{
+    int seeds[SEEDS], n = 0;
+    float w[SEEDS];
+    if (!sg) return 0;
+    const sr_taste *t = sg->taste;
+    if (now >= 0 && now < sg->n) { seeds[n] = now; w[n++] = 1.0f; }
+    int fixed = n;
+    for (int i = 0; t && i < sg->n; i++) {
+        if (i == now || !t->heard[i] || t->never[i]) continue;
+        /* one song may have been an accident, five were none; an album of last month still counts a little */
+        float h = (float)t->heard[i], v = (0.15f + 0.85f * lately(sg, i)) * h / (h + 2.0f) * h / (h + (float)t->passed[i]);
+        int k = n < SEEDS ? n++ : SEEDS;
+        if (k == SEEDS) { if (v <= w[SEEDS - 1]) continue; k--; }
+        for (; k > fixed && w[k - 1] < v; k--) { w[k] = w[k - 1]; seeds[k] = seeds[k - 1]; }
+        w[k] = v; seeds[k] = i;
+    }
+    return n ? sr_suggest_mix(sg, seeds, w, n, 1, out, max) : 0;
+}
+
+static unsigned mixed(unsigned h) { h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; return h ^ h >> 16; }
+static float dice(unsigned seed, int i) { return (float)(mixed(seed + (unsigned)i * 2654435761u) & 0xffff) / 65535.0f; }
+
+int sr_suggest_any(const sr_suggest *sg, unsigned seed, sr_rec *out, int max)
+{
+    if (!sg) return 0;
+    float *rel = calloc((size_t)sg->n + 1, sizeof(float));
+    if (!rel) return 0;
+    for (int i = 0; i < sg->n; i++) rel[i] = 0.3f + 0.6f * dice(seed, i);
+    int n = mmr_select(sg, rel, NULL, -1, 0.95f, 0.18f, 0.38f, 1, NULL, out, max);
+    free(rel);
+    return n;
+}
+
+int sr_suggest_decade(const sr_suggest *sg, int decade, sr_rec *out, int max)
+{
+    if (!sg) return 0;
+    float *rel = calloc((size_t)sg->n + 1, sizeof(float));
+    uint8_t *skip = calloc((size_t)sg->n + 1, 1);
+    char (*rbuf)[80] = calloc((size_t)sg->n + 1, sizeof *rbuf);
+    const char **rptrs = calloc((size_t)sg->n + 1, sizeof *rptrs);
+    int n = 0;
+    if (rel && skip && rbuf && rptrs) {
+        for (int i = 0; i < sg->n; i++) {
+            skip[i] = sg->lib->albums[i].year / 10 != decade / 10;
+            rel[i] = 0.5f;
+            if (skip[i]) continue;
+            for (int k = 0; sg->taste && k < sg->n; k++)        /* the best of what is listened to stands for the taste */
+                if (sg->taste->heard[k] > 1 && k != i) { float v = 0.5f + 0.5f * sr_suggest_pair_sim(sg, i, k); if (v > rel[i]) rel[i] = v; }
+            explain_tags(rbuf[i], sizeof rbuf[i], &sg->items[i], NULL, 0, NULL, 0, 0);
+            rptrs[i] = rbuf[i];
+        }
+        n = mmr_select(sg, rel, skip, -1, 0.80f, 0.18f, 0.38f, 0, rptrs, out, max);
+    }
     free(rel); free(skip); free(rbuf); free(rptrs);
     return n;
+}
+
+void sr_suggest_facets(const sr_suggest *sg, int album, int *genre, int *vibe)
+{
+    *genre = *vibe = -1;
+    if (!sg || album < 0 || album >= sg->n) return;
+    const item_vec *it = &sg->items[album];
+    float bg = 0, bv = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const tag_ref *t = pass ? it->v : it->g;
+        for (int k = 0; k < (pass ? it->nv : it->ng); k++) {
+            int others = 0;
+            if (t[k].id < 0) continue;
+            for (int i = 0; i < sg->n; i++) {
+                const tag_ref *o = pass ? sg->items[i].v : sg->items[i].g;
+                for (int j = 0; i != album && j < (pass ? sg->items[i].nv : sg->items[i].ng); j++) others += o[j].id == t[k].id;
+            }
+            if (others < 2) continue;
+            float w = t[k].idf * (k ? 1.0f : 1.25f);             /* the first one is the one people name */
+            if (w > (pass ? bv : bg)) { *(pass ? &bv : &bg) = w; *(pass ? vibe : genre) = t[k].id; }
+        }
+    }
 }
 
 static void build_query_refs(const sr_suggest *sg, const char *const *tags, int ntags,
@@ -701,7 +843,11 @@ int sr_suggest_tags(const sr_suggest *sg, const char *const *genres, int ngenres
         explain_tags(rbuf[i], sizeof rbuf[i], it, qg, nqg, qv, nqv, sg->lib->albums[i].year);
         rptrs[i] = rbuf[i];
     }
-    int n = mmr_select(sg, rel, NULL, -1, 0.82f, 0.16f, 0.34f, rptrs, out, max);
+    /* what is asked for by name has to be it: on a small card the list ends before the albums that hardly fit */
+    float best = 0;
+    for (int i = 0; i < sg->n; i++) if (!never(sg, i) && rel[i] > best) best = rel[i];
+    for (int i = 0; i < sg->n; i++) if (rel[i] < 0.55f * best) rel[i] = 0;
+    int n = mmr_select(sg, rel, NULL, -1, 0.82f, 0.16f, 0.34f, 0, rptrs, out, max);
     free(rel); free(rbuf); free(rptrs);
     return n;
 }
@@ -713,48 +859,80 @@ int sr_suggest_mood(const sr_suggest *sg, int mood_idx, sr_rec *out, int max)
     return sr_suggest_tags(sg, m->genres, m->ngenres, m->vibes, m->nvibes, out, max);
 }
 
-int sr_suggest_playlist(const sr_suggest *sg, const sr_rec *recs, int nrecs,
-                        int *out_songs, int max_songs, int per_album, unsigned seed)
+/* ---------------------------------------------------------------- the songs of a mix */
+static int says(const char *title, const char *word)    /* as a word of its own, in any case */
+{
+    size_t n = strlen(word);
+    for (const char *p = title; *p; p++)
+        if (!strncasecmp(p, word, n) && !isalpha((unsigned char)p[n]) && (p == title || !isalpha((unsigned char)p[-1]))) return 1;
+    return 0;
+}
+
+/* how good it is to hear this song alone, out of its album */
+static float song_worth(const sr_suggest *sg, int song, unsigned seed)
+{
+    static const char *const NOT_A_SONG[] = { "intro", "introduction", "outro", "interlude", "skit", "commentary", "interview", "reprise", "announcement",
+                                              "applause", "band introductions", "tuning" };
+    const sr_song *s = &sg->lib->songs[song];
+    const sr_album *a = &sg->lib->albums[s->album];
+    float w = 0.8f * dice(seed ^ 0x5bd1e995u, song);
+    if (s->secs > 0 && s->secs < 75) w -= 2.0f;
+    else if (s->secs > 0 && s->secs < 120) w -= 0.3f;
+    else if (s->secs > 720) w -= 0.4f;
+    for (size_t i = 0; i < sizeof NOT_A_SONG / sizeof *NOT_A_SONG; i++) if (says(s->title, NOT_A_SONG[i])) { w -= 1.0f; break; }
+    if (a->title[0] && a->n > 1 && !strcasecmp(s->title, a->title)) w += 0.3f;
+    if (sg->taste && sg->taste->lately[song]) w -= 1.5f;
+    return w;
+}
+
+#define ARTIST_GAP 4
+#define ALBUM_GAP 6
+int sr_suggest_songs(const sr_suggest *sg, const sr_rec *recs, int nrecs, int after, int formats,
+                     int *out_songs, int max_songs, unsigned seed)
 {
     if (!sg || !recs || nrecs <= 0 || !out_songs || max_songs <= 0) return 0;
-    if (per_album < 1) per_album = 1;
-    uint8_t *used = calloc((size_t)nrecs, 1);
-    int *order = calloc((size_t)nrecs, sizeof(int));
-    if (!used || !order) { free(used); free(order); return 0; }
+    int *uses = calloc((size_t)nrecs, sizeof(int)), *by_uses = calloc((size_t)sg->lib->nartists + 1, sizeof(int)), ns = 0;
+    float *top = calloc((size_t)nrecs, sizeof(float));
+    uint8_t *used = calloc((size_t)sg->lib->nsongs + 1, 1), *none = calloc((size_t)nrecs, 1);
+    if (!uses || !by_uses || !top || !used || !none) { free(uses); free(by_uses); free(top); free(used); free(none); return 0; }
+    float best_raw = 0.01f;
+    for (int i = 0; i < nrecs; i++) if (recs[i].raw > best_raw) best_raw = recs[i].raw;
+    for (int i = 0; i < nrecs; i++) { top[i] = recs[i].raw / best_raw; top[i] *= top[i]; }        /* the near ones first, the far ones when these had their turns */
 
-    /* Greedy nearest-neighbor chain starting from the top recommendation so transitions flow smoothly. */
-    order[0] = 0;
-    used[0] = 1;
-    for (int step = 1; step < nrecs; step++) {
-        int prev = recs[order[step - 1]].album, best = -1;
-        float best_sim = -1.0f;
+    int prev = after;
+    while (ns < max_songs) {
+        int bi = -1;
+        float bs = -1e9f;
         for (int i = 0; i < nrecs; i++) {
-            if (used[i]) continue;
-            float s = sr_suggest_pair_sim(sg, prev, recs[i].album);
-            if (s > best_sim) { best_sim = s; best = i; }
-        }
-        if (best < 0) break;
-        used[best] = 1;
-        order[step] = best;
-    }
-
-    int ns = 0;
-    /* Interleave round 0 (best pick from each album), then round 1, for variety. */
-    for (int r = 0; r < per_album && ns < max_songs; r++) {
-        for (int k = 0; k < nrecs && ns < max_songs; k++) {
-            const sr_album *al = &sg->lib->albums[recs[order[k]].album];
-            if (al->n <= r) continue;
-            unsigned h = (seed ^ ((unsigned)recs[order[k]].album * 2654435761u) ^ ((unsigned)r * 40503u));
-            int pick = (int)(h % (unsigned)al->n);
-            /* Avoid duplicating the first pick from the same album in round 1. */
-            if (r > 0 && al->n > 1) {
-                unsigned h0 = (seed ^ ((unsigned)recs[order[k]].album * 2654435761u));
-                if (pick == (int)(h0 % (unsigned)al->n)) pick = (pick + 1) % al->n;
+            int al = recs[i].album, by = sg->lib->albums[al].by;
+            if (none[i]) continue;
+            float s = 0.9f * top[i] - 0.22f * (float)uses[i] - 0.10f * (float)by_uses[by] + 0.12f * dice(seed + (unsigned)ns * 7919u, al);
+            if (prev >= 0) s += 0.30f * sr_suggest_pair_sim(sg, prev, al);
+            for (int k = 1; k <= ALBUM_GAP && k <= ns; k++) {
+                int pa = sg->lib->songs[out_songs[ns - k]].album;
+                if (pa == al) { s -= 1.0f; break; }
+                if (k <= ARTIST_GAP && sg->lib->albums[pa].by == by) { s -= 0.8f; break; }
             }
-            out_songs[ns++] = al->first + pick;
+            if (!ns && after >= 0 && sg->lib->albums[after].by == by) s -= 0.4f;
+            if (s > bs) { bs = s; bi = i; }
         }
+        if (bi < 0) break;
+        const sr_album *a = &sg->lib->albums[recs[bi].album];
+        int pick = -1;
+        float pw = -1e9f;
+        for (int k = a->first; k < a->first + a->n; k++) {
+            if (used[k] || !(formats & (sr_is_dts(sg->lib->songs[k].path) ? 2 : 1))) continue;
+            if (sg->lib->songs[k].secs > 0 && sg->lib->songs[k].secs < 30) continue;
+            float w = song_worth(sg, k, seed);
+            if (w > pw) { pw = w; pick = k; }
+        }
+        if (pick < 0) { none[bi] = 1; continue; }
+        used[pick] = 1;
+        uses[bi]++;
+        by_uses[a->by]++;
+        out_songs[ns++] = pick;
+        prev = recs[bi].album;
     }
-    free(used);
-    free(order);
+    free(uses); free(by_uses); free(top); free(used); free(none);
     return ns;
 }

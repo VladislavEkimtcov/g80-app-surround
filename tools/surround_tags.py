@@ -59,10 +59,10 @@ VIBE_SET = set(CANON_VIBES)
 
 
 def norm_key(s):
-    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode("ascii")
-    s = s.lower().replace("'", "").replace(".", "").replace('"', "")
-    s = re.sub(r"[\s\-/]+", " ", s).strip()
-    return s
+    """A name for comparing: letters and digits, without accents. As sr_lib.c's tag_key(): a folder cannot be called "Where? Volume 1: Here", its name has '-' there."""
+    s = unicodedata.normalize("NFKD", s or "")
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[\W_]", "", s.lower().replace("&", "and"))
 
 
 def norm_tag(s):

@@ -31,7 +31,7 @@ sr_link *sr_link_new(const char *path, int fake)
     snprintf(l->path, sizeof l->path, "%s", path);
     l->fd = -1; l->fake = fake;
     strcpy(l->f.state, "stop"); strcpy(l->f.note, "-"); strcpy(l->f.route, "-");
-    l->f.i = l->at = -1;
+    l->f.i = l->f.next = l->at = -1;
     return l;
 }
 
@@ -84,7 +84,21 @@ static void fake_cmd(sr_link *l, char *s)
         fake_clear(l); f->qver++; f->n = 0; f->i = -1; strcpy(f->state, "stop");
         if (a) l->gen = atoi(a);
     }
-    else if (!strcmp(s, "add") && a) { int id = fake_add(l, a, strcspn(a, "\t")); if (id >= 0) { l->ord[l->nord++] = id; l->own = f->n = l->nq; f->qver++; } }
+    else if (!strcmp(s, "keep") && a) {                      /* the song that is on becomes the first of a new list */
+        char *q = l->at >= 0 ? strdup(l->q[l->ord[l->at]]) : NULL;
+        fake_free(&l->old, &l->nold);
+        l->old = calloc((size_t)up + 1, sizeof *l->old);
+        for (int j = 0; l->old && j < up; j++) l->old[l->nold++] = strdup(l->q[l->ord[l->at + 1 + j]]);
+        fake_clear(l);
+        if (q) { l->ord[l->nord++] = fake_add(l, q, strlen(q)); l->own = l->nq; l->at = f->i = 0; }
+        free(q);
+        l->gen = atoi(a);
+    }
+    else if (!strcmp(s, "filled")) {
+        for (int j = 0; j < l->nold; j++) { int id = fake_add(l, l->old[j], strlen(l->old[j])); if (id >= 0) fake_put(l, l->at + 1 + j, id); }
+        fake_free(&l->old, &l->nold);
+    }
+    else if ((!strcmp(s, "add") || !strcmp(s, "auto")) && a) { int id = fake_add(l, a, strcspn(a, "\t")); if (id >= 0) { l->ord[l->nord++] = id; l->own = f->n = l->nq; f->qver++; } }
     else if (!strcmp(s, "queue") && a) { int id = fake_add(l, a, strcspn(a, "\t")); if (id >= 0) fake_put(l, l->at + 1 + up, id); }
     else if (!strcmp(s, "qclear")) { while (up--) fake_cut(l, l->at + 1); }
     else if (!strcmp(s, "qdrop")) fake_cut(l, k);
@@ -109,6 +123,8 @@ static void fake_cmd(sr_link *l, char *s)
     else if (!strcmp(s, "shuffle") && a) f->shuffle = atoi(a);
     else if (!strcmp(s, "repeat") && a) f->repeat = atoi(a);
     else if (!strcmp(s, "check")) { strcpy(f->state, "check"); f->pos = 0; f->dur = 7.9; }
+    f->gen = l->gen;
+    f->next = l->at + 1 < l->nord ? l->ord[l->at + 1] : -1;
     l->told = 0;
 }
 
@@ -135,9 +151,9 @@ void sr_send(sr_link *l, const char *fmt, ...)
 
 static int parse(sr_status *st, char *s)
 {
-    char *f[13];
+    char *f[15];
     int n = 0;
-    for (char *t; n < 13 && (t = strsep(&s, "\t"));) f[n++] = t;
+    for (char *t; n < 15 && (t = strsep(&s, "\t"));) f[n++] = t;
     if (n < 11) return 0;
     snprintf(st->state, sizeof st->state, "%s", f[1]);
     st->i = atoi(f[2]); st->pos = atof(f[3]); st->dur = atof(f[4]);
@@ -146,6 +162,7 @@ static int parse(sr_status *st, char *s)
     snprintf(st->note, sizeof st->note, "%s", f[8]);
     st->qver = atoi(f[9]); st->n = atoi(f[10]);
     st->seek = n > 11 ? atoi(f[11]) : 0; st->held = n > 12 && atoi(f[12]);
+    st->next = n > 13 ? atoi(f[13]) : -1; st->gen = n > 14 ? atoi(f[14]) : 0;
     return 1;
 }
 
@@ -207,12 +224,14 @@ int sr_poll(sr_link *l, uint64_t now, sr_status *st, sr_item_fn item, void *ud)
         while ((e = memchr(p, '\n', (size_t)(l->in + l->nin - p)))) {
             *e = 0;
             if (!strncmp(p, "st\t", 3)) ch |= parse(st, p);
-            else if (!strncmp(p, "q\t", 2)) { int v, n, g, own; if (sscanf(p + 2, "%d %d %d %d", &v, &n, &g, &own) == 4) item(ud, SR_LIST, g, own, n, NULL); }
+            else if (!strncmp(p, "q\t", 2)) { int v, n, g, own, k = 0; if (sscanf(p + 2, "%d %d %d %d%n", &v, &n, &g, &own, &k) == 4 && p[2 + k] == '\t') item(ud, SR_LIST, g, own, n, p + 3 + k); }
             else if (!strncmp(p, "qi\t", 3)) {
                 char *t = strchr(p + 3, '\t');
                 if (t) { t[1 + strcspn(t + 1, "\t")] = 0; item(ud, SR_SONG, 0, atoi(p + 3), 0, t + 1); }
             }
             else if (!strncmp(p, "qn\t", 3)) { int g, i, k = 0; if (sscanf(p + 3, "%d %d%n", &g, &i, &k) == 2 && p[3 + k] == '\t') item(ud, SR_NEW, g, i, 0, p + 4 + k); }
+            else if (!strncmp(p, "h\t", 2)) item(ud, SR_HEARD, 0, 0, 0, p + 2);
+            else if (!strncmp(p, "hs\t", 3)) { char *t = strchr(p + 3, '\t'); if (t) item(ud, SR_LATELY, 0, atoi(p + 3), 0, t + 1); }
             else if (!strncmp(p, "up\t", 3)) { char *t = strchr(p + 3, '\t'); if (t) item(ud, SR_UP, atoi(p + 3), 0, 0, t + 1); }
             p = e + 1;
         }

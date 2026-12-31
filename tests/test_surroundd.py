@@ -428,7 +428,7 @@ class Car(unittest.TestCase):
         self.e.command('shuffle\t0')
         self.e.command('play\t1')
         self.assertEqual((self.e.gen, self.st()[2], self.up()), (7, '1', ['B']))
-        self.assertEqual(self.e.command('list')[0].split('\t')[2:], ['3', '7', '2'])
+        self.assertEqual(self.e.command('list')[0].split('\t')[2:], ['3', '7', '2', '2', ''])
         self.assertEqual(self.heard(), ['New', 'B'])
 
     def test_queue_alone(self):
@@ -529,7 +529,7 @@ class Car(unittest.TestCase):
                     except BlockingIOError:
                         pass
                 return [x for x in got.decode().split('\n') if x[:2] in ('q\t', 'qn', 'up')]
-            self.assertEqual(talk('list'), ['q\t3\t3\t0\t3', 'up\t0\t'])
+            self.assertEqual(talk('list'), ['q\t3\t3\t0\t3\t3\t', 'up\t0\t'])
             self.go()
             self.assertEqual(talk('queue\t/x.ac3\tT\tA\tB'), ['qn\t0\t3\t/x.ac3', 'up\t0\t3'])
             self.assertEqual(talk('repeat\t0'), [])
@@ -568,9 +568,221 @@ class Car(unittest.TestCase):
         self.e.command('clear')
         self.e.restore(k, False)
         self.assertEqual((self.st()[2], self.up()), ('3', ['B', 'C']))
-        old = b.replace(b'mode\t0\t0\t3\n', b'mode\t0\t0\n')       # as 0.6.0 wrote it
-        self.assertNotEqual(old, b)
-        self.assertEqual(sr_keep.parse_queue(old)['own'], 6)
+        for mode, want in ((b'mode\t0\t0\n', (6, 6)), (b'mode\t0\t0\t3\n', (3, 3))):       # as 0.6.0 and 0.9.0 wrote it
+            old = b.replace(b'mode\t0\t0\t3\t3\t\n', mode)
+            self.assertNotEqual(old, b)
+            o = sr_keep.parse_queue(old)
+            self.assertEqual((o['own'], o['base'], o['name']), want + ('',))
+
+    # -- suggested songs. The album is 0 1 2, the suggested ones are 3, 4, ...
+    def album(self, *auto):
+        """An album with suggested songs, as the UI sends it. Without an album: a mix."""
+        self.e.command('clear\t%d\t%s' % (self.e.gen + 1, '' if auto[:1] != ('mix',) else 'Late Night'))
+        for i, p in enumerate(self.files if auto[:1] != ('mix',) else []):
+            self.e.command('add\t%s\tSong %d\tArtist\tAlbum' % (p, i))
+        self.auto(*[x for x in auto if x != 'mix'])
+        self.e.command('play\t0')
+        self.run_for(1)
+
+    def auto(self, *names):
+        for n in names:
+            p = os.path.join(self.d, n, '01 %s.ac3' % n)
+            if not os.path.exists(p):
+                os.mkdir(os.path.dirname(p))
+                shutil.copy(self.files[0], p)
+            self.e.command('auto\t%s\t%s\tArtist\t%s' % (p, n, n))
+
+    def test_autoplay(self):
+        self.album('S', 'T')
+        self.assertEqual((self.e.alb, self.e.own, self.st()[13:]), (3, 5, ['1', str(self.e.gen)]))
+        self.queue('Q')
+        self.assertEqual((self.up(), self.st()[13]), (['Q'], '5'))
+        self.assertEqual(self.heard(), ['Song 0', 'Q', 'Song 1', 'Song 2', 'S', 'T'])
+        self.assertEqual((self.st()[1], self.st()[2], self.st()[8], self.e.order), ('stop', '0', '-', [0, 1, 2, 3, 4]))
+
+    def test_autoplay_off(self):
+        self.e.command('autoplay\t0')
+        self.album('S', 'T')
+        self.assertEqual(self.heard(), ['Song 0', 'Song 1', 'Song 2'])
+        self.assertEqual((self.st()[1], self.st()[2]), ('stop', '0'))
+        self.album('S', 'T')
+        self.e.command('next')
+        self.e.command('next')
+        self.assertEqual((self.st()[2], self.st()[13]), ('2', '-1'))
+        self.e.command('autoplay\t1')                            # turned on in the last song: at once
+        self.assertEqual(self.st()[13], '3')
+        self.e.command('next')
+        self.queue('Q')
+        self.e.command('autoplay\t0')                            # turned off in a suggested song: what the driver queued still plays
+        self.assertEqual(self.heard(), ['S', 'Q'])
+        self.assertEqual((self.st()[1], self.st()[2]), ('stop', '0'))
+
+    def test_autoplay_and_prev(self):
+        self.album('S', 'T')
+        self.e.command('prev')                                   # the album's last, not the last suggestion
+        self.assertEqual(self.st()[2], '2')
+        for want in ('3', '4', '0'):                             # and behind the last suggestion the album again
+            self.e.command('next')
+            self.assertEqual(self.st()[2], want)
+        self.e.command('prev')
+        self.e.command('next')
+        self.e.command('prev')
+        self.assertEqual(self.st()[2], '2')
+
+    def test_autoplay_repeat_and_shuffle(self):
+        self.album('S', 'T')
+        self.e.command('repeat\t1')                              # all: the album, not what is like it
+        self.assertEqual(self.heard(5), ['Song 0', 'Song 1', 'Song 2', 'Song 0', 'Song 1'])
+        self.e.command('next')
+        self.assertEqual((self.st()[2], self.st()[13]), ('2', '0'))
+        self.e.command('repeat\t2')
+        self.assertEqual(self.st()[13], '-1')
+        self.e.command('repeat\t0')
+        self.e.command('next')
+        self.e.command('repeat\t1')                              # it has left the album: to the end first
+        self.assertEqual(self.st()[13], '4')
+        self.e.command('next')
+        self.assertEqual(self.st()[13], '0')
+        self.e.command('repeat\t0')
+        for _i in range(20):
+            self.e.command('shuffle\t1')
+            self.album('S', 'T')
+            self.assertEqual((sorted(self.e.order[:3]), self.e.order[0], self.e.order[3:]), ([0, 1, 2], 0, [3, 4]))
+        for _i in range(3):
+            self.e.command('next')
+        self.e.command('shuffle\t0')                             # among the suggested ones: nothing moves
+        self.assertEqual((self.st()[2], self.st()[13]), ('3', '4'))
+        self.e.command('next')
+        self.e.command('next')                                   # the album again, in its order
+        self.assertEqual((self.st()[2], self.e.order), ('0', [0, 1, 2, 3, 4]))
+
+    def test_mix(self):
+        self.e.command('autoplay\t0')                            # a mix does not ask for that
+        self.album('mix', 'S', 'T', 'U')
+        self.assertEqual((self.e.alb, self.e.own, self.e.name), (0, 3, 'Late Night'))
+        self.assertEqual(self.e.command('list')[0].split('\t')[2:], ['3', str(self.e.gen), '3', '0', 'Late Night'])
+        self.e.command('prev')
+        self.assertEqual(self.st()[2], '0')
+        self.e.command('shuffle\t1')
+        self.e.command('shuffle\t0')
+        self.assertEqual(self.heard(), ['S', 'T', 'U'])
+        b, _at, _secs, _st = self.e.snapshot()
+        k = sr_keep.parse_queue(b)
+        self.assertEqual((k['own'], k['base'], k['name']), (3, 0, 'Late Night'))
+
+    def test_keep(self):
+        """Similar songs behind the one that is on: it plays on without a break."""
+        self.album('S')
+        self.queue('Q')
+        self.e.command('next')
+        self.e.command('next')
+        self.pull(20)
+        track, out, pos = self.e.track, len(self.outs), self.st()[3]
+        self.queue('R')
+        g = self.e.gen + 1
+        self.e.command('keep\t%d\tLike Album' % g)
+        self.assertIsNone(self.e.snapshot())
+        while self.pull() != self.e.quiet['ac3'][0]:             # the song ends just now: a moment of silence, not the end
+            pass
+        self.auto('T', 'U')
+        self.e.command('filled')
+        self.assertEqual((self.e.track, self.st()[2], self.st()[14], self.e.name, self.up()), (track, '0', str(g), 'Like Album', ['R']))
+        self.assertEqual(self.heard(), ['Song 1', 'R', 'T', 'U'])
+        self.assertEqual(len(self.outs), out)
+        self.assertEqual([q[1] for q in self.e.queue], ['Song 1', 'T', 'U', 'R'])
+        self.assertTrue(pos)
+        self.e.command('keep\t%d\tX' % (g + 1))                  # and nobody sends the rest: the song ends, that is all
+        self.e.command('toggle')
+        self.run_for(3)
+        self.assertEqual(self.heard(), ['Song 1'])
+
+    def test_autoplay_after_the_start(self):
+        self.album('S', 'T')
+        self.queue('Q')
+        for _i in range(4):
+            self.e.command('next')
+        b, at, _secs, state = self.e.snapshot()
+        k = sr_keep.parse_queue(b)
+        k.update(at=at, secs=0.0, state=state)
+        self.assertEqual((k['own'], k['base'], k['order'], at), (5, 3, [0, 5, 1, 2, 3, 4], 4))
+        self.e.command('stop')
+        self.e.command('clear')
+        self.e.restore(k, False)
+        self.e.command('toggle')
+        self.run_for(1)
+        self.assertEqual(self.heard(), ['S', 'T'])
+
+    def test_autoplay_any_order_of_presses(self):
+        """2000 random commands: nothing is lost or doubled, the suggested songs keep their order, and what the screen calls the next song is it."""
+        rnd = random.Random(7)
+        self.album('S', 'T', 'U')
+        for k in range(2000):
+            c = rnd.choice(['next'] * 5 + ['prev'] * 2 + ['end'] * 5 + ['queue', 'qdrop', 'shuffle', 'repeat', 'autoplay', 'autoplay', 'keep', 'new', 'new'])
+            following, at = self.e._next(), self.e.order[self.e.at]
+            if c == 'end':
+                went = self.e._ended()
+                now = self.e.order[self.e.at]
+                if self.e.repeat == 2:
+                    self.assertEqual((went, now), (True, at))
+                else:
+                    self.assertEqual((went, now), (True, following) if following >= 0 else (False, self.e.order[0]))
+            elif c == 'queue':
+                self.queue('Q')
+            elif c == 'keep':
+                self.e.command('keep\t%d\tK' % (self.e.gen + 1))
+                self.auto('S', 'T')
+                self.e.command('filled')
+                self.assertEqual((self.e.at, self.e.alb, self.e.own), (0, 0, 3))
+            elif c == 'new':
+                self.e.command('clear\t%d' % (self.e.gen + 1))
+                n = rnd.randrange(3)                             # none: a mix
+                for p in self.files[:n]:
+                    self.e.command('add\t%s\tS\tA\tB' % p)
+                self.auto('S', 'T', 'U')
+                self.e.command('play\t%d' % rnd.randrange(n or 1))
+            else:
+                self.e.command('%s\t%d' % (c, rnd.randrange({'repeat': 3}.get(c, 2)) if c != 'qdrop' else (self.e._upcoming() or [0])[0]))
+            o = self.e.order
+            self.assertEqual(([i for i in sorted(o) if i < self.e.own], len(set(o))), (list(range(self.e.own)), len(o)), c)
+            self.assertTrue(0 <= self.e.at < len(o), c)
+            some = [i for i in o if self.e.alb <= i < self.e.own]
+            self.assertEqual(some, sorted(some), c)
+            self.assertEqual(sr_keep.parse_queue(self.e.snapshot()[0])['base'], self.e.alb)
+
+    def test_what_was_listened_to(self):
+        t = self.e.taste = sr_keep.Taste(self.d)
+        self.album('S', 'T', 'U', 'V')
+        me = os.path.basename(self.d).encode()                   # the album's folder
+
+        def of(k):
+            return t.albums.get(k, [0] * 5)[:4]
+        self.pull(20)
+        self.assertEqual((t.seq, t.albums), (0, {}))
+        self.e.command('stop')                                   # stopped and gone on: still the same song, noted once
+        self.e.command('toggle')
+        self.run_for(1)
+        self.pull(70)
+        self.assertEqual((self.st()[2], t.seq, of(me)), ('1', 1, [1, 0, 1, 0]))
+        self.e.command('next')                                   # within the album that says nothing
+        self.e.command('next')
+        self.assertEqual((self.st()[2], of(b'S')), ('3', [0] * 4))
+        self.e.command('next')                                   # at once: it was not even heard
+        self.assertEqual((self.st()[2], of(b'S')), ('4', [0] * 4))
+        self.e.track.count *= 100                                # a long song
+        self.e.track.f = open(self.files[0], 'rb')
+        self.e.PASSED_S = (0.5, 45.0)
+        self.pull(40)
+        self.e.command('next')
+        self.assertEqual((self.st()[2], of(b'T')), ('5', [0, 1, 0, 0]))
+        self.pull(55)
+        self.assertEqual((of(b'U'), len(t.songs)), ([1, 0, 2, 0], 2))
+        self.e.command('never\t%s\t1' % self.files[0])
+        self.assertEqual(of(me), [1, 0, 1, 1])
+        lines, ver = t.news(-1)
+        self.assertEqual((sorted(lines)[:2], len(lines), lines[-1][:5]), ([b'h\t0\t1\t0\t0\tT', b'h\t1\t0\t1\t1\t' + me], 4, b'hs\t2\t'))
+        self.e.command('never\t%s\t0' % self.files[0])
+        lines, ver = t.news(ver)
+        self.assertEqual((lines[0], len(lines), t.news(ver)), (b'h\t1\t0\t1\t0\t' + me, 2, ([], ver)))
 
     def test_winding(self):
         """Now Playing's time bar: whole frames from the chosen place, playing goes on, paused stays paused, never the next song."""
@@ -587,7 +799,7 @@ class Car(unittest.TestCase):
             self.assertEqual(a[:100] + a[104:], bytearray(one[:100] + one[104:]))
             return struct.unpack('>I', bytes(a[100:104]))[0]
         self.go()
-        self.assertEqual(self.st()[11:], ['0', '0'])
+        self.assertEqual(self.st()[11:13], ['0', '0'])
         at = which(self.pull())
         self.assertEqual(which(self.pull()), at + 1)
         self.e.command('seek\t16.01\t0\t71')                     # between two frames: the one that is running there
@@ -1192,6 +1404,41 @@ class Kept(unittest.TestCase):
         self.assertEqual(said[-1], 'ro')
 
 
+    def test_taste(self):
+        t = sr_keep.Taste(self.d)
+        for i in range(300):
+            t.heard('/m/Surround/T\u00eft %d/%02d x.ac3' % (i % 3, i), False)
+        t.passed('/m/Surround/T\u00eft 1/01 x.ac3')
+        t.passed('/m/Surround/T\u00eft 1/01 x.ac3')
+        t.never('/m/Surround/T\u00eft 2/01 x.ac3', True)
+        t.heard('no folder', True)
+        self.assertTrue(t.new)
+        t.write()
+        self.assertFalse(t.new)
+        t = sr_keep.Taste(self.d)
+        self.assertEqual((t.n, t.seq, len(t.songs), t.new), (1, 300, t.SONGS, False))
+        self.assertEqual([t.albums['T\u00eft %d' .encode() % i][:4] for i in range(3)], [[100, 0, 298, 0], [100, 2, 299, 0], [100, 0, 300, 1]])
+        t.heard('/m/Surround/T\u00eft 1/01 x.ac3', True)          # the driver's own choice
+        self.assertEqual(t.albums['T\u00eft 1'.encode()][:4], [101, 1, 301, 0])
+        t.write()
+        new = os.path.join(self.d, t.FILES[t.n % 2])
+        b = rd(new)
+        for cut in (0, 1, 30, len(b) // 2, len(b) - 3):          # the power went while the newest was written: the one before it counts
+            with open(new, 'wb') as f:
+                f.write(b[:cut])
+            self.assertEqual((sr_keep.Taste(self.d).n, sr_keep.Taste(self.d).seq), (1, 300))
+        for i in range(2 * t.ALBUMS):                            # it does not grow for ever; "never" is not forgotten
+            t.heard('/m/x%d/1.ac3' % i, True)
+        self.assertEqual((len(t.albums), t.albums['T\u00eft 2'.encode()][3]), (t.ALBUMS, 1))
+        # paused, and only the taste is new: it gets to the card
+        said = []
+        c = sr_keep.Card(self.k, said.append, lambda s: None, None, t)
+        for i in range(300):
+            c.job((self.q, 0, 1.0, 'pause'), 100.0 + i / 10.0)
+            if said[-1] == 'rw':
+                c.answer('rw-ok', 100.0 + i / 10.0)
+        self.assertEqual((said, sr_keep.Taste(self.d).seq), (['rw', 'ro'], t.seq))
+
     def test_sound_log(self):
         now = [1.8e9]
         g = sr_keep.SoundLog(self.d, lambda: now[0])
@@ -1402,5 +1649,20 @@ class Restart(unittest.TestCase):
             shutil.rmtree(d)
 
 
+def side_by_side(module, parts):
+    """The tests of a file in several processes: they mostly wait. With names or on a small computer as unittest does it."""
+    names = [n for c in list(vars(module).values()) if isinstance(c, type) and issubclass(c, unittest.TestCase) and c.__module__ == module.__name__
+             for n in parts(c)]
+    if sys.argv[1:] or (os.cpu_count() or 1) < 8:
+        unittest.main(module)
+    ps = [(n, subprocess.Popen([sys.executable, '-W', 'ignore', module.__file__, n], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)) for n in names]
+    bad = 0
+    for n, p in ps:
+        t = p.communicate()[0].decode('utf-8', 'replace')
+        bad += p.returncode != 0
+        print('%s: %s' % (n, t if p.returncode else t.strip().split('\n')[-3]))
+    sys.exit(bad)
+
+
 if __name__ == '__main__':
-    unittest.main()
+    side_by_side(sys.modules['__main__'], lambda c: [c.__name__])

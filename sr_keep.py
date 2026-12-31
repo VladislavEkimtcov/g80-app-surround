@@ -8,6 +8,8 @@
                     paused, stopped or another song starts. The power may go at any moment: a record that was cut fails
                     its checksum, and the one before it counts. No file grows, so the card's file table is left alone
 
+    taste.0/1       what was really listened to, for the suggestions (Taste): written in turn, the newest whole one counts
+
     sound_log.txt   what the sound did and why, newest at the end, over several starts of the car: the unit's own memory
                     forgets it when the power goes. A fixed size, written in place, together with the place
 
@@ -36,10 +38,12 @@ def _crc(b):
     return zlib.crc32(b) & 0xFFFFFFFF
 
 
-def queue_bytes(queue, order, routes, shuffle, repeat, own=None):
-    """own: so many entries are the album's, the others the driver queued. 0.6.0 and older read the file, too, without that."""
+def queue_bytes(queue, order, routes, shuffle, repeat, own=None, base=None, name=''):
+    """own: so many entries are the list's, the others the driver queued; base: so many of them are the album's, the others are suggested songs
+    (surroundd.py); name: of the mix. Older versions read the file, too, without what they do not know."""
+    own = len(queue) if own is None else own
     rows = ['surround-resume 1', 'routes\t%s\t%s' % (routes.get('ac3') or '-', routes.get('dts') or '-'),
-            'mode\t%d\t%d\t%d' % (shuffle, repeat, len(queue) if own is None else own), 'order\t%s' % ' '.join(['%d' % i for i in order])]
+            'mode\t%d\t%d\t%d\t%d\t%s' % (shuffle, repeat, own, own if base is None else base, name), 'order\t%s' % ' '.join(['%d' % i for i in order])]
     return b'\n'.join([_b(r) for r in rows] + [b'q\t' + b'\t'.join([_b(x) for x in q]) for q in queue]) + b'\nend\n'
 
 
@@ -55,9 +59,10 @@ def parse_queue(data):
         if sorted(o) != list(range(len(q))) or [x for x in q if len(x) != 4]:
             return None
         names = [_s(x) if x in (b'flag', b'raw', b'stereo') else None for x in routes[1:3]]
+        own = min(max(0, int(mode[3])), len(q)) if len(mode) > 3 else len(q)
         return {'id': _crc(data), 'queue': q, 'order': o, 'routes': {'ac3': names[0], 'dts': names[1]},
-                'shuffle': int(mode[1]), 'repeat': int(mode[2]) % 3,
-                'own': min(max(0, int(mode[3])), len(q)) if len(mode) > 3 else len(q)}
+                'shuffle': int(mode[1]), 'repeat': int(mode[2]) % 3, 'own': own,
+                'base': min(max(0, int(mode[4])), own) if len(mode) > 4 else own, 'name': _s(mode[5]) if len(mode) > 5 else ''}
     except (ValueError, IndexError):
         return None
 
@@ -148,6 +153,106 @@ class Keep(object):
         self.n, self.qid, self.cur = self.n + 1, qid, cur        # from here on the other list is not needed
 
 
+class Taste(object):
+    """What was listened to: for each album folder the songs heard, the suggested songs passed over, when it was heard last, and "never suggest it".
+    "When" is counted in songs, for the unit's clock jumps by years. Also the last songs themselves, so that no mix brings them again soon.
+    Used by the service's loop and the output's thread."""
+    FILES = ('taste.0', 'taste.1')
+    ALBUMS, SONGS = 800, 240
+
+    def __init__(self, folder=None):
+        self.folder, self.lock = folder, threading.Lock()
+        self.n, self.seq, self.albums, self.songs = 0, 0, {}, []
+        self.new, self.ver = False, 0                            # not on the card yet; counts the changes, for the UIs
+        for f in folder and self.FILES or ():
+            self._parse(_read(os.path.join(folder, f), 1024 * 1024))
+
+    def _parse(self, data):
+        body, _x, end = data.rstrip(b'\n').rpartition(b'\nend\t')
+        try:
+            r = [x.split(b'\t') for x in body.split(b'\n')]
+            if int(end) != _crc(body) or r[0] != [b'surround-taste 1'] or int(r[1][1]) <= self.n:
+                return
+            albums = dict([(x[5], [int(x[1]), int(x[2]), int(x[3]), int(x[4]), 0]) for x in r[3:]])
+            self.n, self.seq, self.songs, self.albums = int(r[1][1]), int(r[1][2]), [int(x) for x in r[2][1].split()], albums
+        except (ValueError, IndexError):
+            pass
+
+    @staticmethod
+    def key(path):
+        """-> (the album's folder, the song's number), as sr_taste.c has them."""
+        p = _b(path).split(b'/')
+        return p[-2] if len(p) > 1 else b'', _crc(b'/'.join(p[-2:]))
+
+    def _note(self, path, what):
+        folder, song = self.key(path)
+        if not folder:
+            return
+        self.lock.acquire()
+        try:
+            if folder not in self.albums and len(self.albums) >= self.ALBUMS:
+                old = [(a[2], k) for k, a in self.albums.items() if not a[3]]
+                if not old:
+                    return
+                del self.albums[min(old)[1]]
+            a = self.albums.setdefault(folder, [0, 0, 0, 0, 0])
+            what(a, song)
+            self.ver += 1
+            a[4], self.new = self.ver, True
+        finally:
+            self.lock.release()
+
+    def heard(self, path, chosen):
+        """chosen: the driver's own choice, not a suggestion: that makes good for a suggestion passed over."""
+        def what(a, song):
+            self.seq += 1
+            a[0], a[1], a[2] = a[0] + 1, max(0, a[1] - 1) if chosen else a[1], self.seq
+            self.songs = ([x for x in self.songs if x != song] + [song])[-self.SONGS:]
+        self._note(path, what)
+
+    def passed(self, path):
+        def what(a, _song):
+            a[1] += 1
+        self._note(path, what)
+
+    def never(self, path, on):
+        def what(a, _song):
+            a[3] = int(on)
+        self._note(path, what)
+
+    def news(self, since):
+        """-> (the lines for a UI that knows version since; -1: nothing, the version it knows then)."""
+        self.lock.acquire()
+        try:
+            if since == self.ver:
+                return [], since
+            return [b'h\t' + _b('%d\t%d\t%d\t%d\t' % tuple(a[:4])) + k for k, a in self.albums.items() if a[4] > since] + \
+                [_b('hs\t%d\t%s' % (self.seq, ' '.join(['%d' % x for x in self.songs])))], self.ver
+        finally:
+            self.lock.release()
+
+    def write(self):
+        self.lock.acquire()
+        try:
+            n, self.new = self.n + 1, False
+            body = b'\n'.join([b'surround-taste 1', _b('n\t%d\t%d' % (n, self.seq)), _b('s\t%s' % ' '.join(['%d' % x for x in self.songs]))] +
+                              [_b('a\t%d\t%d\t%d\t%d\t' % tuple(a[:4])) + k for k, a in self.albums.items()])
+        finally:
+            self.lock.release()
+        try:
+            f = open(os.path.join(self.folder, self.FILES[n % 2]), 'wb')
+            try:
+                f.write(body + _b('\nend\t%d\n' % _crc(body)))
+                f.flush()
+                os.fsync(f.fileno())
+            finally:
+                f.close()
+            self.n = n
+        except (IOError, OSError):
+            self.new = True
+            raise
+
+
 class SoundLog(object):
     """The last SIZE bytes of log lines, with the unit's clock."""
     SIZE = 32768
@@ -192,8 +297,8 @@ class Card(object):
     SOON_S = 2.0                         # after a change of the song or the state, but not for each of ten quick skips
     AGAIN_S = 30.0                       # after a refusal
 
-    def __init__(self, keep, send, log, sound=None):
-        self.keep, self.send, self.log, self.sound = keep, send, log, sound
+    def __init__(self, keep, send, log, sound=None, taste=None):
+        self.keep, self.send, self.log, self.sound, self.taste = keep, send, log, sound, taste
         self.wrote = None                # what the card has: (qid source, at, state)
         self.at = self.no_before = -1e9
         self.asked = None
@@ -207,7 +312,8 @@ class Card(object):
         self.snap = snap
         key = (snap[0], snap[1], snap[3])
         due = now - self.at >= (self.EVERY_S if key == self.wrote else self.SOON_S)
-        if not due or now < self.no_before or (key == self.wrote and snap[3] != 'play' and not (self.sound and self.sound.new)):
+        more = (self.sound and self.sound.new) or (self.taste and self.taste.new)
+        if not due or now < self.no_before or (key == self.wrote and snap[3] != 'play' and not more):
             return
         if self.asked is not None and now - self.asked < 6.0:
             return
@@ -237,6 +343,8 @@ class Card(object):
         try:
             self.keep.write(s)
             self.wrote, self.at, self.bad = (s[0], s[1], s[3]), now, False
+            if self.taste is not None and self.taste.new:
+                self.taste.write()
             if self.sound is not None and self.sound.new:
                 self.sound.write()
         except (IOError, OSError):

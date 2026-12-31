@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # test.sh: the player's tests, then the UI headless with a small library and a stand-in player (screenshots in
 # build/host/surround/screens/run), then the target build. LIB=<folder> uses another library, for the pictures.
+# The parts of the UI tests run side by side, each with its own data folder and log; inside a part the order matters.
 set -euo pipefail
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export G80_PLATFORM="${G80_PLATFORM:-$D/../g80-platform}"
@@ -10,7 +11,7 @@ exec 3<&-
 echo "== player"
 mkdir -p "$D/build"
 python3 -W ignore "$D/tests/test_surroundd.py" >"$D/build/player.log" 2>&1 & PLAYER=$!        # 12 s, beside the rest
-"$D/build.sh" host >/dev/null
+"$D/build.sh" host >/dev/null; "$D/build.sh" tests >/dev/null; "$D/build.sh" flowgen
 python3 -W ignore "$D/tests/test_both.py" >"$D/build/both.log" 2>&1 & BOTH=$!                  # the screen and the player together, 20 s
 T="$B/screens"; rm -rf "$T"; mkdir -p "$T/app" "$T/lib"
 L="${LIB:-$T/lib}"
@@ -20,11 +21,32 @@ if [ -z "${LIB:-}" ]; then
     printf '{"artist":"The Artist 2","album":"Album \\"2\\"","year":1999,"genre":"Rock","tracks":[{"title":"One","file":"01 Song 2.01.ac3","secs":200},{"title":"Two","file":"../x.ac3"},{"title":"Three","file":"03 Song 2.03.ac3","secs":61}]}' > "$L/Artist 2 - Album 2/album.json"
     mkdir "$L/empty"; echo '{broken' > "$L/Artist 1 - Album 1/album.json"
 fi
-export G80_LOG_DIR="$T/log" G80_SURROUND_FAKE=1
+export G80_SURROUND_FAKE=1
+PARTS=()
+# on a small computer one after the other: the player's tests beside them measure times
+pace() { [ "$(getconf _NPROCESSORS_ONLN)" -ge 8 ] || while kill -0 "$!" 2>/dev/null; do sleep 0.1; done; }
+part() { DATA="$T/data-$1"; export G80_LOG_DIR="$T/log-$1"; }        # first line of a part
 run() {   # run NAME < script
     cat > "$T/$1.txt"
-    G80_HEADLESS="$T/run/$1" G80_SCRIPT="$T/$1.txt" G80_APP_DIR="$T/app" G80_DATA_DIR="$T/data" G80_SURROUND_ROOT="$L" "$B/surround" || fail "$1: exit $?"
+    G80_HEADLESS="$T/run/$1" G80_SCRIPT="$T/$1.txt" G80_APP_DIR="$T/app" G80_DATA_DIR="$DATA" G80_SURROUND_ROOT="$L" "$B/surround" || fail "$1: exit $?"
 }
+S="$T/sug"; mkdir -p "$S"
+salbum() {
+    mkdir -p "$S/$1"
+    echo x > "$S/$1/01 Opening.ac3"; echo x > "$S/$1/02 Finale.ac3"
+    [ -n "${2:-}" ] && printf '%s\n' "$2" > "$S/$1/album.json"
+}
+salbum "Band A - Cosmic Voyage" '{"artist":"Band A","album":"Cosmic Voyage","year":1975,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","epic","cinematic"]}'
+salbum "Band B - Orbit Echo"    '{"artist":"Band B","album":"Orbit Echo","year":1974,"genre":"Rock","genres":["prog-rock","space-rock","art-rock"],"vibes":["spatial","atmospheric","hypnotic","cinematic"]}'
+salbum "Band B - Orbit Two"     '{"artist":"Band B","album":"Orbit Two","year":1976,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","epic"]}'
+salbum "Band B - Orbit Three"   '{"artist":"Band B","album":"Orbit Three","year":1977,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","cinematic"]}'
+salbum "Band C - Night Trio"    '{"artist":"Band C","album":"Night Trio","year":1969,"genre":"Jazz","genres":["modal-jazz","jazz-fusion"],"vibes":["nocturnal","moody","smooth","virtuosic"]}'
+salbum "Band D - Iron Hammer"   '{"artist":"Band D","album":"Iron Hammer","year":1981,"genre":"Metal","genres":["heavy-metal","hard-rock"],"vibes":["dark","heavy","raw","rebellious"],"tracks":[{"title":"Intro (Live)","file":"01 Opening.ac3","secs":95},{"title":"Hammer Down","file":"02 Finale.ac3","secs":240}]}'
+salbum "Band E - Velvet Rain"   '{"artist":"Band E","album":"Velvet Rain","year":1985,"tracks":[{"title":"Rain","file":"01 Opening.ac3","secs":210}]}'
+salbum "Band F - Old Tape"      '{"artist":"Band F","album":"Old Tape","year":1972,"genre":"Rock"}'
+printf '{"albums":{"Band E - Velvet Rain":{"genres":["sophisti-pop","synth-pop"],"vibes":["nocturnal","atmospheric","smooth","late-rain-drive"]}}}\n' > "$S/tags.json"
+(
+part play
 echo "== browse, sound check, play"
 run a <<'S'
 parked 0
@@ -66,8 +88,8 @@ key back press
 key back press
 key back press
 S
-grep -q '"ac3": 3' "$T/data/surround.json" || fail "the stereo answer is not kept"
-rm -rf "$T/data"
+grep -q '"ac3": 3' "$DATA/surround.json" || fail "the stereo answer is not kept"
+rm -rf "$DATA"
 run b <<'S'
 parked 1
 key jog press 3
@@ -90,7 +112,7 @@ key jog press 1
 key push press
 wait 300
 shot 13_now_shuffle_repeat
-tap 1000 400
+tap 1000 356
 wait 300
 shot 14_now_seek
 key right press
@@ -126,7 +148,7 @@ shot 22_artists
 key back press
 key back press
 S
-grep -q '"ac3": 1, "dts": 0' "$T/data/surround.json" || fail "the surround answer is not kept"
+grep -q '"ac3": 1, "dts": 0' "$DATA/surround.json" || fail "the surround answer is not kept"
 tail -1 "$T/run/b/proto.txt" | grep -q '^back-unhandled' || fail "BACK must end in back-unhandled"
 echo "== the bubble: above the controls, gone with the next touch, which still works"
 G80_SURROUND_SAY=other run n <<'S'
@@ -136,10 +158,10 @@ key push press
 key push press
 key push press
 wait 1500
-tap 1000 400
+tap 1000 356
 wait 300
 shot 43_bubble
-tap 719 548
+tap 719 496
 wait 300
 shot 44_bubble_gone_paused
 key back press
@@ -188,7 +210,7 @@ key jog press 1
 expect-title now Song 1.01 0
 key jog press -1
 key push press
-tap 1000 400
+tap 1000 356
 wait 100
 expect-title now Song 1.01 seek
 shot 68_wind_touch
@@ -197,7 +219,7 @@ expect-title menu 0 of 8
 key menu press
 expect-title now Song 1.01 -1
 key push press
-tap 845 548
+tap 845 496
 wait 200
 expect-title now Song 1.02 2
 key jog press -9
@@ -212,7 +234,7 @@ key back press
 key back press
 S
 echo "== the car's sound test has answered already"
-rm -rf "$T/data"; mkdir -p "$T/x29/x29_20261223_100000" "$T/x29/x30_20261223_100000"
+rm -rf "$DATA"; mkdir -p "$T/x29/x29_20261223_100000" "$T/x29/x30_20261223_100000"
 printf 'ref=all\nac3_flag=each\n' > "$T/x29/x29_20261223_100000/routes.txt"          # an older run does not count
 printf 'ref=all\nac3_flag=noise\nac3_raw=each (car switched to 0x11)\ndts_flag=no-answer\nunit_ac3=each\n' > "$T/x29/x30_20261223_100000/routes.txt"
 export G80_SURROUND_X29="$T/x29/*/routes.txt"
@@ -230,12 +252,15 @@ key back press
 key back press
 S
 unset G80_SURROUND_X29
-grep -q '"ac3": 2, "dts": 0' "$T/data/surround.json" || fail "the sound test's answer is not used"
+grep -q '"ac3": 2, "dts": 0' "$DATA/surround.json" || fail "the sound test's answer is not used"
+:
+) >"$T/part-play.txt" 2>&1 & PARTS+=($!:play); pace
+(
+part search
 echo "== search"
 mkdir -p "$T/find"
 album() { mkdir -p "$T/find/$1"; echo x > "$T/find/$1/01 a.ac3"; printf '{"artist":"%s","album":"%s","tracks":[{"title":"%s","file":"01 a.ac3"}]}' "$2" "$3" "$4" > "$T/find/$1/album.json"; }
 album 1 R.E.M. Up "Don't Stop"; album 2 Jay-Z "Black Album" "One"; album 3 AC/DC "Back in Black" "Two"; album 4 "Beyoncé" "Four" "Three"; album 5 "Pink Floyd" "The Wall" "Hey You"
-"$D/build.sh" tests >/dev/null
 "$B/t_search" "$T/find" || fail "search"
 run s <<'S'
 parked 1
@@ -334,21 +359,27 @@ key left press
 key back press
 key back press
 S
+:
+) >"$T/part-search.txt" 2>&1 & PARTS+=($!:search); pace
+(
+part menu
 echo "== side menu, Cover Flow from files"
 F="$T/flow"; mkdir -p "$F"
 for i in 1 2 3 4 5 6 7 8 9; do mkdir "$F/$i"; echo x > "$F/$i/01 a.ac3"; ffmpeg -v error -f lavfi -i "testsrc2=size=400x400,hue=h=$((i * 40))" -frames:v 1 "$F/$i/cover.jpg"; done
-"$D/build.sh" flowgen
 "$B/flowgen" "$F"/[1-7] >/dev/null; echo x >> "$F/7/cover.jpg"                      # 7: the file is of another cover; 8, 9: none
-rm -rf "$T/data" "$T/log"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+rm -rf "$DATA" "$G80_LOG_DIR"; mkdir "$DATA"; echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"
 L="$F"; run m <<'S'
 parked 1
 wait 800
 key menu press
-expect-title menu 0 of 4
+expect-title menu 0 of 5
 shot 38_menu
 key jog press 2
 key push press
-expect-title menu 2 of 4
+expect-title menu 2 of 5
+key jog press 1
+key push press
+expect-title menu 3 of 5
 key menu press
 expect-title main 0
 key jog press 2
@@ -382,8 +413,8 @@ key back press
 key back press
 key back press
 S
-python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["resume"] == 0 and d["song"].endswith("/9/01 a.ac3")' "$T/data/surround.json" || fail "surround.json: $(cat -v "$T/data/surround.json")"
-grep -h 'cover flow:' "$T"/log/* || fail "no Cover Flow report"
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); assert d["resume"] == 0 and d["autoplay"] == 0 and d["song"].endswith("/9/01 a.ac3")' "$DATA/surround.json" || fail "surround.json: $(cat -v "$DATA/surround.json")"
+grep -h 'cover flow:' "$G80_LOG_DIR"/* || fail "no Cover Flow report"
 echo "== Minimize: the screen closes, the next start goes back to where it was, once"
 run w <<'S'
 parked 1
@@ -394,12 +425,12 @@ key jog press 3
 key push press
 expect-title tracks 0
 key menu press
-expect-title menu 0 of 6
+expect-title menu 0 of 7
 shot 45_minimize
 key push press
 S
 grep -q '^back-unhandled' "$T/run/w/proto.txt" || fail "Minimize must end in back-unhandled"
-grep -q '"screens": "9 9 ' "$T/data/surround.json" || fail "Minimize keeps no screens: $(cat -v "$T/data/surround.json")"
+grep -q '"screens": "9 9 ' "$DATA/surround.json" || fail "Minimize keeps no screens: $(cat -v "$DATA/surround.json")"
 run x <<'S'
 parked 1
 wait 300
@@ -435,9 +466,13 @@ key jog press 1
 expect-title main 1
 key back press
 S
-grep -q '"screens"' "$T/data/surround.json" && fail "the screens are kept after they were used"
+grep -q '"screens"' "$DATA/surround.json" && fail "the screens are kept after they were used"
+:
+) >"$T/part-menu.txt" 2>&1 & PARTS+=($!:menu); pace
+(
+part queue
 echo "== the queue: + beside a song, the title bar's button, the buttons, the dial"
-L="$T/lib"; rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+L="$T/lib"; rm -rf "$DATA"; mkdir "$DATA"; echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"
 run q <<'S'
 parked 1
 key jog press 3
@@ -513,7 +548,7 @@ key jog press 3
 key push press
 key jog press 1
 key menu press
-expect-title menu 0 of 6
+expect-title menu 0 of 7
 key jog press 2
 wait 100
 shot 56_menu_add
@@ -530,7 +565,7 @@ expect-title queue 8 0
 key back press
 expect-title now Song 1.01 1
 S
-echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"
 run u <<'S'
 parked 1
 key jog press 5
@@ -581,6 +616,10 @@ shot 61_search_add
 tap 1110 36
 expect-title queue 2 0
 S
+:
+) >"$T/part-queue.txt" 2>&1 & PARTS+=($!:queue); pace
+(
+part new
 echo "== names the unit cannot say: album.json has the accents, the folder has what readdir says of it"
 A="$T/accents"; mkdir -p "$A/Nobody - Test" "$A/Zo? - Test"
 echo x > "$A/Nobody - Test/07 D?j? Vu (ft. ?ngstr?m).ac3"; echo x > "$A/Zo? - Test/01 Something.ac3"
@@ -593,7 +632,7 @@ fresh() { mkdir -p "$N/$1"; echo x > "$N/$1/01 a.ac3"; touch -t "$2" "$N/$1"; } 
 fresh "A - Newest" 201903100000; fresh "B - Too old" 201901080000; fresh "C - Just in time" 201901100000; fresh "D - Second" 201903090000
 touch "$N/D - Second/01 a.ac3"; touch "$N/B - Too old"                                 # a new flow.bin makes no album new
 "$B/t_search" "$N" --new > "$T/new.txt"; printf 'Newest\nSecond\nJust in time\n' | diff - "$T/new.txt" || fail "New: which albums, in which order"
-rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1}' > "$T/data/surround.json"
+rm -rf "$DATA"; mkdir "$DATA"; echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"
 L="$N"; run e <<'S'
 parked 1
 key jog press 1
@@ -634,60 +673,176 @@ key back press
 S
 for i in $(seq 10 40); do fresh "E - Later $i" "2019031100$i"; done
 "$B/t_search" "$N" --new > "$T/new.txt"; [ "$(wc -l < "$T/new.txt" | tr -d ' ') $(head -1 "$T/new.txt") $(tail -1 "$T/new.txt")" = "20 Later 40 Later 21" ] || fail "New: the last 20: $(cat "$T/new.txt")"
+:
+) >"$T/part-new.txt" 2>&1 & PARTS+=($!:new); pace
+(
+part suggest
 echo "== suggestions: genres, vibes, sidecar tags.json, MMR diversity, moods, UI"
-S="$T/sug"; mkdir -p "$S"
-salbum() {
-    mkdir -p "$S/$1"
-    echo x > "$S/$1/01 Opening.ac3"; echo x > "$S/$1/02 Finale.ac3"
-    [ -n "${2:-}" ] && printf '%s\n' "$2" > "$S/$1/album.json"
-}
-salbum "Band A - Cosmic Voyage" '{"artist":"Band A","album":"Cosmic Voyage","year":1975,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","epic","cinematic"]}'
-salbum "Band B - Orbit Echo"    '{"artist":"Band B","album":"Orbit Echo","year":1974,"genre":"Rock","genres":["prog-rock","space-rock","art-rock"],"vibes":["spatial","atmospheric","hypnotic","cinematic"]}'
-salbum "Band B - Orbit Two"     '{"artist":"Band B","album":"Orbit Two","year":1976,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","epic"]}'
-salbum "Band B - Orbit Three"   '{"artist":"Band B","album":"Orbit Three","year":1977,"genre":"Rock","genres":["prog-rock","space-rock"],"vibes":["spatial","atmospheric","cinematic"]}'
-salbum "Band C - Night Trio"    '{"artist":"Band C","album":"Night Trio","year":1969,"genre":"Jazz","genres":["modal-jazz","jazz-fusion"],"vibes":["nocturnal","moody","smooth","virtuosic"]}'
-salbum "Band D - Iron Hammer"   '{"artist":"Band D","album":"Iron Hammer","year":1981,"genre":"Metal","genres":["heavy-metal","hard-rock"],"vibes":["dark","heavy","raw","rebellious"]}'
-salbum "Band E - Velvet Rain"   '{"artist":"Band E","album":"Velvet Rain","year":1985,"tracks":[{"title":"Rain","file":"01 Opening.ac3","secs":210}]}'
-salbum "Band F - Old Tape"      '{"artist":"Band F","album":"Old Tape","year":1972,"genre":"Rock"}'
-printf '{"albums":{"Band E - Velvet Rain":{"genres":["sophisti-pop","synth-pop"],"vibes":["nocturnal","atmospheric","smooth","late-rain-drive"]}}}\n' > "$S/tags.json"
 "$B/t_suggest" "$S" || fail "suggestions"
-rm -rf "$T/data"; mkdir "$T/data"; echo '{"ac3": 1, "dts": 1, "recent": ["Band A - Cosmic Voyage"]}' > "$T/data/surround.json"
+rm -rf "$DATA"; mkdir "$DATA"; echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"
 L="$S"; run g <<'S'
 parked 1
 key jog press 7
 wait 100
 shot 80_main_suggest
 key push press
-expect-title suggest 0
+expect-title suggest -2
 wait 200
 shot 81_suggest_for_you
-tap 220 555
+key jog press 1
+expect-title suggest -1
+key push press
 expect-title moods 0
 wait 200
 shot 82_moods
-tap 300 150
+key back press
+expect-title suggest -1
+key right press
 expect-title suggest 0
+key left press
+expect-title suggest -2
+tap 220 580
+expect-title moods 0
+tap 300 150
+expect-title suggest -1
 wait 200
 shot 83_suggest_mood
+key jog press 1
+expect-title suggest 0
+key push press
+expect-title tracks 0
+key back press
+expect-title suggest 0
 key back press
 key back press
 key back press
 key jog press -9
 key jog press 3
 key push press
-key jog press 1
 key menu press
-expect-title menu 0 of 6
+expect-title menu 0 of 7
 shot 84_menu_like
 key jog press 3
 key push press
-expect-title suggest 0
+wait 100
+expect-title more 1 of 7
+shot 85_more
+key back press
+expect-title menu 3 of 7
+key push press
+expect-title more 1 of 7
+key jog press 1
+key push press
+expect-title suggest -1
 wait 200
-shot 85_suggest_like
+shot 86_suggest_like
+key menu press
+key menu press
+expect-title suggest -1
+key back press
+expect-title albums 0
+key push press
+expect-title tracks 0
+shot 96_album
+tap 224 580
+expect-title more 1 of 7
+key back press
+expect-title tracks 0
+key back press
+key back press
+S
+:
+) >"$T/part-suggest.txt" 2>&1 & PARTS+=($!:suggest); pace
+(
+part like
+echo "== more like this: from the song that plays, which plays on; never; Autoplay behind an album; the menu keeps its last line"
+rm -rf "$DATA"; mkdir "$DATA"; echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"; L="$S"
+run h <<'S'
+parked 1
+key jog press 3
+key push press
+key push press
+key push press
+wait 1500
+expect-title now Opening 1
+shot 87_now_next
+key right press
+wait 200
+expect-title now Finale 1
+key right press
+wait 300
+shot 88_now_autoplay
+key left press
+wait 200
+expect-title now Finale 1
+key menu press
+expect-title menu 0 of 8
+key jog press 3
+key push press
+expect-title more 1 of 7
+shot 89_more_now
+key push press
+wait 300
+expect-title now Finale 1
+shot 90_plays_on
+key right press
+wait 300
+shot 91_now_mix
+key menu press
+key jog press 9
+expect-title menu 7 of 8
+key back press
+key back press
 key back press
 key back press
 key back press
 S
+echo "== Suggestions, minimized: opened again where it was"
+rm -rf "$DATA"; mkdir "$DATA"; echo '{"ac3": 1, "dts": 1}' > "$DATA/surround.json"
+run i <<'S'
+parked 1
+key jog press 7
+key push press
+key jog press 1
+key push press
+key jog press 1
+key push press
+expect-title suggest -1
+key jog press 2
+expect-title suggest 1
+key menu press
+key push press
+S
+grep -q '"screens": "[^"]* 12 -101 1 ' "$DATA/surround.json" || fail "Minimize in Suggestions: $(cat -v "$DATA/surround.json")"
+run j <<'S'
+parked 1
+wait 300
+shot 92_back_in_suggestions
+key left press
+expect-title suggest -1
+key push press
+wait 300
+shot 93_mix_plays
+key back press
+key back press
+key back press
+key back press
+key jog press 9
+key push press
+wait 100
+shot 94_settings
+key jog press 2
+key push press
+wait 100
+shot 95_settings_autoplay_off
+key back press
+key back press
+S
+grep -q '"autoplay": 0' "$DATA/surround.json" || fail "Settings: Autoplay"
+:
+) >"$T/part-like.txt" 2>&1 & PARTS+=($!:like); pace
+(
+part none
 echo "== no music"
 L="$T/none"; run c <<'S'
 parked 1
@@ -695,6 +850,11 @@ wait 200
 shot 23_no_music
 key back press
 S
+:
+) >"$T/part-none.txt" 2>&1 & PARTS+=($!:none); pace
+BAD=""
+for i in "${PARTS[@]}"; do wait "${i%:*}" || BAD="$BAD ${i#*:}"; cat "$T/part-${i#*:}.txt"; done
+[ -z "$BAD" ] || fail "parts:$BAD"
 echo "== player: the result"
 wait $PLAYER || { cat "$D/build/player.log"; fail "tests/test_surroundd.py"; }
 wait $BOTH || { cat "$D/build/both.log"; fail "tests/test_both.py"; }

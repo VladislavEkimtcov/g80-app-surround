@@ -2,6 +2,7 @@
 """The real screen (host build, headless, real clock) and the real service over their socket, with stand-ins for aplay and the car:
 the driver's queue from the dial to the order in which the files are played. test.sh builds the screen first.
 G80_TEST_PY=<a Python 2>: the service runs in that one, as on the head unit (2.6)."""
+import json
 import os
 import shutil
 import signal
@@ -14,7 +15,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_surroundd import APLAY, D, DATA, SND, rd  # noqa: E402
+from test_surroundd import APLAY, D, DATA, SND, rd, side_by_side  # noqa: E402
 
 UI = os.path.join(D, 'build/host/surround/surround')
 
@@ -27,11 +28,7 @@ class Both(unittest.TestCase):
                 f.write(t)
         os.chmod(d + '/aplay', stat.S_IRWXU)
         os.mkdir(d + '/data')
-        for a in ('One', 'Two'):
-            os.makedirs('%s/lib/%s' % (d, a))
-            for i in range(1, 6):
-                with open('%s/lib/%s/%02d %s%d.ac3' % (d, a, i, a, i), 'wb') as f:
-                    f.write(rd(DATA + '/check.ac3') * 20)                    # 158 s, played eight times as fast
+        self.library(d + '/lib')
         with open(d + '/data/surround.json', 'w') as f:
             f.write('{"ac3": 2, "dts": 2}')
         self.env = dict(os.environ, PATH=d + ':' + os.environ['PATH'], REC=d + '/rec', G80_SURROUND_SOCK=d + '/s', G80_DATA_DIR=d + '/data',
@@ -50,6 +47,13 @@ class Both(unittest.TestCase):
         self.line.settimeout(0.2)
         self.title = ''
         time.sleep(1)                                            # on, and it has found the service
+
+    def library(self, lib, albums=('One', 'Two'), songs=5, parts=20):        # 158 s a song, played eight times as fast
+        for a in albums:
+            os.makedirs(lib + '/' + a)
+            for i in range(1, songs + 1):
+                with open('%s/%s/%02d %s%d.ac3' % (lib, a, i, a, i), 'wb') as f:
+                    f.write(rd(DATA + '/check.ac3') * parts)
 
     def service(self):
         self.p = subprocess.Popen([os.environ.get('G80_TEST_PY') or sys.executable, D + '/surroundd.py'], env=self.env, stderr=self.err)
@@ -77,6 +81,17 @@ class Both(unittest.TestCase):
         if self.title != want:
             self.tell()
         self.assertEqual(self.title, want)
+
+    def now(self, secs=0.6):
+        """The title as it is when so much time has passed."""
+        end = time.time() + secs
+        while time.time() < end:
+            try:
+                t = [x[6:] for x in self.line.recv(4096).decode().split('\n') if x.startswith('title ')]
+            except socket.timeout:
+                continue
+            self.title = t[-1] if t else self.title
+        return self.title
 
     def tell(self):
         """What the service says about itself: a failure on a build machine leaves nothing else behind."""
@@ -213,5 +228,77 @@ class Both(unittest.TestCase):
         self.expect('queue 0 0')
 
 
+class Similar(Both):
+    """Suggestions: Three is like One, Two a little; two songs each, 4 s to listen to."""
+    test_winding = test_queue = None
+
+    def library(self, lib):
+        Both.library(self, lib, ('One', 'Two', 'Three'), 2, 4)
+        t = {'One': (['prog-rock', 'space-rock'], ['spatial', 'epic']), 'Three': (['prog-rock', 'art-rock'], ['spatial', 'cinematic']),
+             'Two': (['classic-rock'], ['raw'])}
+        with open(lib + '/tags.json', 'w') as f:
+            json.dump({'albums': dict((a, {'genres': g, 'vibes': v}) for a, (g, v) in t.items())}, f)
+
+    def taste(self):
+        """What the service says was listened to: {album: (heard, passed over, last, never)}."""
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(5)
+        s.connect(self.d + '/s')
+        s.sendall(b'list\n')
+        b = b''
+        while b'\nhs\t' not in b:                                # the last line of it
+            b += s.recv(4096)
+        s.close()
+        return dict((f[5], tuple(int(v) for v in f[1:5])) for f in [x.split('\t') for x in b.decode().split('\n')] if f[0] == 'h' and len(f) == 6)
+
+    def first(self):
+        """The first album of the main menu's Albums is One: it plays."""
+        self.key('jog 3', 'push')
+        self.expect('albums 0')
+        self.key('push', 'push')
+        self.expect('now One1 1')
+
+    def test_the_album_is_over(self):
+        self.first()
+        self.key('right')
+        self.expect('now One2 1')
+        end = time.time() + 12
+        while self.player()[1] < 2 and time.time() < end:
+            time.sleep(0.1)
+        st, i, at = self.player()
+        self.assertEqual((st, i), ('play', 2))                   # nobody touched anything
+        self.key('back', 'back')                                 # the title has the song wherever the driver is
+        self.assertEqual(self.taste()['One'][:2], (1, 0))        # the second song was listened to, the first was not
+        self.assertEqual(self.now()[:5], 'Three', self.title)    # not Two, although it is the next one in the list
+
+    def test_similar_songs_from_now_on(self):
+        self.first()
+        self.key('menu', 'jog 3', 'push')
+        self.expect('more 1 of 4')
+        before = self.player()
+        self.key('push')
+        self.expect('now One1 1')
+        after = self.player()
+        self.assertEqual((before[0], after[:2]), ('play', ('play', 0)))
+        self.assertTrue(before[2] < after[2], (before, after))   # the song was not begun again
+        self.key('right')
+        self.assertEqual(self.now()[:9], 'now Three', self.title)
+        self.assertEqual(self.player()[1], 1)
+
+    def test_never(self):
+        self.key('jog 3', 'push', 'jog 1', 'menu', 'jog 3', 'push')          # One, Three, Two
+        self.expect('more 1 of 4')
+        self.key('jog 9')
+        self.expect('more 3 of 4')
+        self.key('push', 'menu')
+        self.expect('albums 1')
+        time.sleep(0.5)
+        self.assertEqual(self.taste()['Three'][3], 1)
+        self.key('jog -1', 'push', 'push')
+        self.expect('now One1 1')
+        self.key('right', 'right')                               # behind the album: Two is left
+        self.assertEqual(self.now()[:7], 'now Two', self.title)
+
+
 if __name__ == '__main__':
-    unittest.main()
+    side_by_side(sys.modules['__main__'], lambda c: [c.__name__ + '.' + n for n in unittest.getTestCaseNames(c, 'test') if getattr(c, n)])

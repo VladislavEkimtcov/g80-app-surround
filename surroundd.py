@@ -21,15 +21,22 @@ known, never from a disc, given back at the end and after a crash; a source the 
 After the car was switched off with our music on, it goes on by itself at the next start, where it was (sr_keep.py; "resume"
 in the app's surround.json, on by default): the service waits until the car is on and has set its own source.
 
+Suggested songs: the UI sends some with every album ("auto"), the ones most like it (sr_suggest.c). They stand behind the album's in the
+same list: entries 0 ... base-1 are the album's, base ... own-1 the suggested ones. With "autoplay" on the music goes on into them when the album
+is over; repeat "all" stays in the album. A mix is a list of suggested songs only: base = 0, and it plays whatever "autoplay" says. Nobody needs the UI
+for all that: it may be closed or stopped. What was listened to, and which suggestions were passed over, is noted for the next ones (sr_keep.Taste).
+
 The driver's queue: songs that play next, after the current one and before the rest of the album. They are entries of the same
 list, behind the album's own (index >= own), and stand in the play order right after the current song. So next, previous,
 going on after a start all work as for any song. A new album does not empty the queue; a song that was played leaves it.
 
-Commands (UI -> here)               add PATH TITLE ARTIST ALBUM | clear [GEN] | play I [SECS] | toggle | pause | resume | next |
+Commands (UI -> here)               add PATH TITLE ARTIST ALBUM | auto PATH TITLE ARTIST ALBUM (a suggested song) | clear [GEN [NAME]] | play I [SECS] | toggle | pause | resume | next |
     prev | seek SECS | stop | shuffle 0|1 | repeat 0|1|2 | routes ac3=R dts=R | check FMT ROUTE | list | autoresume 0|1 | car ready|sound (sr_car.py: the car's Sound screen)
+    keep GEN NAME | auto ... | filled (a new list around the song that is on, which plays on: a mix like it) | autoplay 0|1 | never PATH 0|1 (its album)
     queue PATH TITLE ARTIST ALBUM (at its end) | qmove I STEPS (-1: one place earlier) | qdrop I | qplay I (now) | qclear
-Lines (here -> UI)                  st STATE I POS DUR SHUFFLE REPEAT ROUTE NOTE QVER N | q QVER N GEN OWN | qi I PATH TITLE ARTIST ALBUM
+Lines (here -> UI)                  st STATE I POS DUR SHUFFLE REPEAT ROUTE NOTE QVER N SEEK HELD NEXT GEN | q QVER N GEN OWN BASE NAME | qi I PATH TITLE ARTIST ALBUM
     qn GEN I PATH (an entry the driver queued) | up GEN I I ... (the queue, in its order; sent when it changes)
+    h HEARD PASSED LAST NEVER FOLDER | hs SEQ CRC ... (sr_keep.Taste: all of it after "list", then what changed)
 I is a place in the list and stays the same until the next "clear"; GEN says which list a line is about.
 STATE: stop, wait, play, pause, check.  Head unit Python 2.6; Python 3 for the tests.
 """
@@ -288,6 +295,10 @@ class Engine(object):
     SEEN_S = 3.0                         # for our own source to show up in the car's log
     OFF_S = 5.0                          # the car is off: silence at once, the device is let go after this
     QUEUE_MAX = 100
+    AUTO_MAX = 100                       # suggested songs in a list
+    FILL_S = 2.0                         # so long the end of a song waits for the rest of a list that is being filled
+    HEARD_S = 90.0                       # listened to: so long, or half of the song
+    PASSED_S = (2.0, 45.0)               # "next" within this: a suggestion that did not please. Earlier it was not even heard
     SEEK_END_S = 3.0                     # nobody winds nearer to the end of a song: that would be the next one (surround.c: SK_END)
 
     def __init__(self, snd, source, data, output=Output, clock=time.time, log=None, can=None):
@@ -302,7 +313,12 @@ class Engine(object):
             f.close()
             self.quiet[k] = (burst(k, q), q)
         self.queue, self.order, self.qver = [], [], 0
-        self.own, self.gen = 0, 0        # so many entries are the album's; which list this is
+        self.own, self.gen = 0, 0        # so many entries are the list's; which list this is
+        self.alb, self.name = 0, ''      # so many of them are the album's, the others are suggested; the name of a mix
+        self.autoplay = True
+        self.taste = sr_keep.Taste()     # main() gives the one of the card
+        self.on, self.on_s, self.counted = None, 0.0, False      # the entry that was opened last, how much of it was heard, is it noted
+        self.fill_at = -1e9
         self.carry, self.filling = [], False         # between "clear" and "play": the driver's queue; the list is not whole yet
         self.snap_ver, self.snap_bytes = None, b''
         self.at = -1                     # place in order
@@ -369,19 +385,28 @@ class Engine(object):
                 if self.auto is not None:
                     self._auto_end('the driver was faster')
             if c == 'list':
-                return ['q\t%d\t%d\t%d\t%d' % (self.qver, len(self.queue), self.gen, self.own)] + \
+                return ['q\t%d\t%d\t%d\t%d\t%d\t%s' % (self.qver, len(self.queue), self.gen, self.own, self.alb, self.name)] + \
                     ['qi\t%d\t%s' % (i, '\t'.join(q)) for i, q in enumerate(self.queue)]
-            if c == 'add' and len(a) == 4 and self.own == len(self.queue):
-                self.queue.append(a)
-                self.order.append(len(self.queue) - 1)
-                self.own += 1
-                self.qver += 1
+            if c == 'add' and len(a) == 4 and self.alb == len(self.queue):
+                self._add(a)
+                self.alb += 1
+            elif c == 'auto' and len(a) == 4 and self.own == len(self.queue):
+                if self.own - self.alb < self.AUTO_MAX:
+                    self._add(a)
             elif c == 'clear':
-                self.gen = int(a[0]) if a else self.gen + 1
+                gen = int(a[0]) if a else self.gen + 1
                 self._close()
-                self.carry += [self.queue[i] for i in self._upcoming()]
-                self.queue, self.order, self.at, self.own, self.filling = [], [], -1, 0, True
-                self.qver += 1
+                self._new_list([], gen, a[1] if len(a) > 1 else '')
+            elif c == 'keep' and a:
+                i = self.order[self.at] if self.checking is None and 0 <= self.at < len(self.order) else -1
+                self._new_list(i >= 0 and [self.queue[i]] or [], int(a[0]), a[1] if len(a) > 1 else '')
+                if i >= 0 and self.on is not None:               # still the same song, half heard perhaps
+                    self.on = (self.gen, 0)
+            elif c == 'filled':
+                self.filling, songs, self.carry = False, self.carry, []
+                self._enqueue(songs)
+            elif c == 'never' and len(a) == 2:
+                self.taste.never(a[0], a[1] == '1')
             elif c == 'queue' and len(a) == 4:
                 self._enqueue([a])
             elif c in ('qmove', 'qdrop', 'qplay') and a:
@@ -418,6 +443,8 @@ class Engine(object):
                     k, _s, v = kv.partition('=')
                     if k in self.routes:
                         self.routes[k] = v if v in ROUTES else None
+            elif c == 'autoplay' and a:
+                self.autoplay = a[0] == '1'
             elif c == 'autoresume' and a:
                 self.autoresume = a[0] == '1'
             elif c == 'car' and a and self.car is not None:      # "ready" when the menu opens: starting it takes a second
@@ -442,9 +469,9 @@ class Engine(object):
                 st = 'check' if st == 'play' else 'wait'
             i = self.order[self.at] if 0 <= self.at < len(self.order) else -1
             pos = max(0.0, t.pos - (LATENCY if st in ('play', 'check') else 0)) if t else self.resume_at
-            return 'st\t%s\t%d\t%.1f\t%.1f\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d' % (
+            return 'st\t%s\t%d\t%.1f\t%.1f\t%d\t%d\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d' % (
                 st, i, pos, t.secs if t else 0.0, self.shuffle, self.repeat, self.route or '-', self.note or '-',
-                self.qver, len(self.queue), self.seeked, int(self.held))
+                self.qver, len(self.queue), self.seeked, int(self.held), self._next(), self.gen)
         finally:
             self.lock.release()
 
@@ -463,7 +490,8 @@ class Engine(object):
                 used = sorted(self.order)                        # without what was queued and removed
                 new = dict([(i, k) for k, i in enumerate(used)])
                 self.snap_bytes = sr_keep.queue_bytes([self.queue[i] for i in used], [new[i] for i in self.order], self.routes,
-                                                      self.shuffle, self.repeat, len([i for i in used if i < self.own]))
+                                                      self.shuffle, self.repeat, len([i for i in used if i < self.own]),
+                                                      len([i for i in used if i < self.alb]), self.name)
             pos = max(0.0, self.track.pos - LATENCY) if self.track is not None else self.resume_at
             st = 'play' if self.state in ('play', 'wait') else self.state
             return (self.snap_bytes, self.at, pos, st if self.autoresume else 'stop')
@@ -474,7 +502,7 @@ class Engine(object):
         """At the start: the list as it was. go_on: play when the car is ready."""
         self.queue, self.order, self.routes = k['queue'], k['order'], k['routes']
         self.shuffle, self.repeat = k['shuffle'], k['repeat']
-        self.own, self.filling = k['own'], False
+        self.own, self.alb, self.name, self.filling = k['own'], k.get('base', k['own']), k.get('name', ''), False
         self.at, self.resume_at = k['at'], k['secs']
         self.qver += 1
         if self.at < 0:                                          # songs were queued, nothing was played
@@ -569,6 +597,58 @@ class Engine(object):
             self.snd.put('base 0x%02x %d' % self.base)
             self.boot_until, self.wake_until, self.reassert_at = now + self.BOOT_S, now + self.WAKE_S, now + 2.0
 
+    # -- the list, and the suggested songs in it
+    def _add(self, song):
+        self.queue.append(song)
+        self.order.append(len(self.queue) - 1)
+        self.own += 1
+        self.qver += 1
+
+    def _new_list(self, songs, gen, name):
+        """Songs that play on come first; the rest follows ("add", "auto"), then "play" or "filled". The driver's queue stays."""
+        self.carry += [self.queue[i] for i in self._upcoming()]
+        self.gen, self.name, self.filling, self.fill_at = gen, name, True, self.clock()
+        self.queue, self.order, self.at = songs, list(range(len(songs))), len(songs) - 1
+        self.own, self.alb = len(songs), 0
+        self.qver += 1
+
+    def _suggested(self, i):
+        return self.alb <= i < self.own
+
+    def _over(self, n):
+        """Place n in the order: is it behind the end of the list?"""
+        if n >= len(self.order):
+            return True
+        if not self.alb or not self._suggested(self.order[n]):
+            return False
+        if not self.autoplay or self.repeat != 1:
+            return not self.autoplay
+        last = [i for i in self.order[:max(0, n)] if i < self.own][-1:]              # "repeat all": the album again, unless it is left behind already
+        return not (last and self._suggested(last[0]))
+
+    def _next(self):
+        """The entry that comes by itself after the current one, for the UI. -1: none."""
+        if self.checking is not None or self.repeat == 2 or not self.order:
+            return -1
+        if not self._over(self.at + 1):
+            return self.order[self.at + 1]
+        return ([i for i in self.order if i < self.own] or [-1])[0] if self.repeat == 1 else -1
+
+    def _listened(self):
+        """Another frame of the song went out."""
+        self.on_s += self.track.step
+        if not self.counted and self.checking is None and self.on_s >= min(self.HEARD_S, self.track.secs / 2):
+            self.counted, i = True, self.order[self.at]
+            self.taste.heard(self.queue[i][0], not self._suggested(i))
+
+    def _passed_over(self):
+        """The driver goes on to the next song. Within an album that says nothing; of a suggested song it does."""
+        i = self.order[self.at] if 0 <= self.at < len(self.order) else -1
+        if self._suggested(i) and (self.alb or i) and self.on == (self.gen, i) and not self.counted and \
+                self.PASSED_S[0] <= self.on_s < self.PASSED_S[1]:
+            self.counted = True
+            self.taste.passed(self.queue[i][0])
+
     # -- the queue
     def _upcoming(self):
         """The driver's queue: the queued songs right after the current one."""
@@ -620,23 +700,28 @@ class Engine(object):
         """The list starts again: what the driver had queued and heard is not part of it."""
         cur = self.order[self.at:self.at + 1]
         self.order = [i for i in self.order if i < self.own] or cur
+        if not self.shuffle:                                     # it may have been turned off behind the album
+            self.order.sort()
 
     def _shuffle(self, on):
+        """The album's songs. The suggested ones are mixed already: they stay as they are, behind it."""
         cur, up = self.order[self.at] if 0 <= self.at < len(self.order) else None, self._upcoming()
         self.shuffle = int(on)
-        rest, head = list(range(self.own)), []
+        if [i for i in self.order[:self.at + 1] if self._suggested(i)]:
+            return
+        rest, head = list(range(self.alb)), []
         if cur is not None:
             # the song of the album that a queued one came after
-            last = ([i for i in self.order[:self.at + 1] if i < self.own] or [None])[-1]
+            last = ([i for i in self.order[:self.at + 1] if i < self.alb] or [None])[-1]
             head = [i for i in (last, cur) if i is not None]
             if last == cur:
                 del head[0]
         if on:
             rest = [i for i in rest if i not in head]
             random.shuffle(rest)
-        elif head and head[0] < self.own:
+        elif head and head[0] < self.alb:
             head, rest = rest[:head[0]] + head, rest[head[0] + 1:]
-        self.order, self.at = head + up + rest, len(head) - 1
+        self.order, self.at = head + up + rest + list(range(self.alb, self.own)), len(head) - 1
 
     def _close(self):
         if self.track is not None:
@@ -684,6 +769,8 @@ class Engine(object):
         # chosen while no file was open, by a length from album.json that may be wrong
         t.seek(self.resume_at if self.resume_at < t.secs else t.secs - self.SEEK_END_S)
         self.track, self.route = t, r
+        if self.on != (self.gen, self.order[self.at]):           # else it goes on after a stop
+            self.on, self.on_s, self.counted = (self.gen, self.order[self.at]), 0.0, False
         return True
 
     def _start(self):
@@ -713,7 +800,9 @@ class Engine(object):
             return False
         was = self.state
         n = self.at + d
-        if n >= len(self.order):
+        if d > 0 and not by_itself:
+            self._passed_over()
+        if d > 0 and self._over(n):
             if self.repeat != 1 and by_itself:
                 return False
             if self.own:
@@ -723,7 +812,9 @@ class Engine(object):
             up, left = self._upcoming(), self.order[self.at:self.at + 1]
             self._set_upcoming([])
             back = [i for i in left if i >= self.own and n >= 0]
-            self.at = n if n >= 0 else len(self.order) - 1
+            if n < 0:                                            # from the first song to the album's last; the first of a mix begins again
+                n = ([k for k, i in enumerate(self.order) if i < self.alb] or [0 if self.own else len(self.order) - 1])[-1]
+            self.at = n
             if back:
                 self._set_upcoming(self._upcoming() + up)
             else:
@@ -810,7 +901,10 @@ class Engine(object):
                     self.log('skipped: %s' % sys.exc_info()[1])
                     fr = None
                 if fr is not None:
+                    self._listened()
                     return fr if raw else burst(out.kind, fr)
+                if self.filling and self.clock() - self.fill_at < self.FILL_S:
+                    return self.quiet[out.kind][1 if raw else 0]         # what comes next is on its way
                 if self.checking is not None or not self._ended():
                     self._stop(keep_note=True)
             return None
@@ -826,7 +920,7 @@ class Engine(object):
             if self._step(1, True):
                 self.lead = 0.0                                  # no gap inside an album
                 return True
-            if self.at + 1 >= len(self.order) and self.repeat != 1:
+            if self._over(self.at + 1) and self.repeat != 1:
                 break
             if self.note == 'check-needed':
                 break
@@ -1195,6 +1289,7 @@ class Client(object):
     def __init__(self, s):
         self.s, self.inp, self.outp = s, b'', b''
         self.asked, self.up = False, None                        # the queue: told after the list, and when it changed
+        self.taste = -1                                          # what was listened to: this version was told
 
 
 class Server(object):
@@ -1237,7 +1332,7 @@ class Server(object):
                     for x in lines:
                         x = x.decode('utf-8', 'replace')
                         if x == 'list':
-                            c.asked, c.up = True, None
+                            c.asked, c.up, c.taste = True, None, -1
                         for y in self.e.command(x if str is not bytes else x.encode('utf-8')):
                             self._put(c, y)
                     self.last = None
@@ -1269,6 +1364,10 @@ class Server(object):
                 c.up = news
                 for y in news:
                     self._put(c, y)
+            if c.asked and len(c.outp) < 4096:
+                lines, c.taste = self.e.taste.news(c.taste)
+                for y in lines:
+                    self._put(c, y)
 
     def close(self):
         for c in self.clients:
@@ -1280,12 +1379,12 @@ class Server(object):
             pass
 
 
-def wanted(path):
-    """The menu's "Resume Playback" in the UI's surround.json: on unless it says 0."""
+def wanted(path, what):
+    """"Resume Playback" or "Autoplay" in the UI's surround.json: on unless it says 0."""
     try:
         f = open(path)
         try:
-            return json.loads(f.read()).get('resume', 1) != 0
+            return json.loads(f.read()).get(what, 1) != 0
         finally:
             f.close()
     except (IOError, OSError, ValueError, AttributeError):
@@ -1349,9 +1448,10 @@ def main():
     card, rest = None, b''
     if folder:
         keep = sr_keep.Keep(folder)
-        e.autoresume = wanted(os.path.join(folder, 'surround.json'))
+        e.autoresume, e.autoplay = [wanted(os.path.join(folder, 'surround.json'), x) for x in ('resume', 'autoplay')]
+        e.taste = sr_keep.Taste(folder)
         k = keep.load()
-        card = sr_keep.Card(keep, ask if ctl else None, log, sound)
+        card = sr_keep.Card(keep, ask if ctl else None, log, sound, e.taste)
         if k is not None:
             # a second start after a crash does not play by itself: the song may be what broke it
             e.restore(k, e.autoresume and os.environ.get('G80_SERVICE_RUN', '1') == '1')

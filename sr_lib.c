@@ -106,10 +106,23 @@ static void free_tags(char **arr, int n)
     free(arr);
 }
 
+/* A name for comparing: small letters and digits. A folder cannot be called "Where? Volume 1: Here": its name has '-' there. */
+static void tag_key(const char *src, char *dst, size_t cap)
+{
+    char t[256];
+    size_t o = 0;
+    norm_str(src, t, sizeof t);
+    for (const char *p = t; *p && o + 4 < cap; p++) {
+        if (*p == '&') { memcpy(dst + o, "and", 3); o += 3; }
+        else if (isalnum((unsigned char)*p) || (*p & 0x80)) dst[o++] = *p;
+    }
+    dst[o] = 0;
+}
+
 static int tag_entry_matches(const char *key_name, const g80j *entry, const char *folder_norm, const char *aa_norm)
 {
     char kn[256];
-    norm_str(key_name, kn, sizeof kn);
+    tag_key(key_name, kn, sizeof kn);
     if (kn[0] && (!strcmp(kn, folder_norm) || !strcmp(kn, aa_norm))) return 1;
     const g80j *al = g80j_get(entry, "aliases");
     if (g80j_kind(al) == G80J_ARR) {
@@ -117,7 +130,7 @@ static int tag_entry_matches(const char *key_name, const g80j *entry, const char
         for (size_t i = 0; i < len; i++) {
             const char *s = g80j_str(g80j_at(al, i), NULL);
             if (!s) continue;
-            norm_str(s, kn, sizeof kn);
+            tag_key(s, kn, sizeof kn);
             if (kn[0] && (!strcmp(kn, folder_norm) || !strcmp(kn, aa_norm))) return 1;
         }
     }
@@ -129,8 +142,8 @@ static void apply_tags_overlay(sr_album *a, const g80j *tags_map)
     if (!tags_map || g80j_kind(tags_map) != G80J_OBJ) return;
     char aa_raw[520], fn[256], aan[256];
     snprintf(aa_raw, sizeof aa_raw, "%s - %s", a->artist ? a->artist : "", a->title ? a->title : "");
-    norm_str(a->folder, fn, sizeof fn);
-    norm_str(aa_raw, aan, sizeof aan);
+    tag_key(a->folder, fn, sizeof fn);
+    tag_key(aa_raw, aan, sizeof aan);
     size_t len = g80j_len(tags_map);
     for (size_t i = 0; i < len; i++) {
         const char *k = g80j_key_at(tags_map, i);

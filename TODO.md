@@ -1,5 +1,9 @@
 # Open
 
+- **Car, 0.11.0:** Suggestions, More Like This and Autoplay are tested on the computer only, with a stand-in for the amplifier. To hear in the car: is
+  there a gap or a click where the album ends and Autoplay begins, and where "Play Similar Songs" puts a mix behind the song that is on?
+- Limits to judge by driving with it: a song counts as heard after 90 s or half of it, as passed over when skipped after 2 to 45 s (`HEARD_S`, `PASSED_S`
+  in `surroundd.py`); how much that moves an album: `by_taste` in `sr_suggest.c`.
 - **Car, 0.9.0:** New in the main menu: the albums put on the card last come first (emulator: a FAT card with dates of its own; the limits, 20 albums and
   60 days beside the newest, are `SR_NEW_MAX` and `SR_NEW_DAYS` in `sr_lib.h`).
 - **Car, 0.8.0:** moving within a song with the dial **works (owner, 2026-12-30)**. Not commented on: 5 s a click, 10 s after 4 fast clicks, 20 s after 12 (`seek_turn` in `surround.c`; fast:
