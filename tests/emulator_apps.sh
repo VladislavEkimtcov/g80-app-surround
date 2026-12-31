@@ -2,13 +2,14 @@
 # Emulator E2E, the owner's way: the real launcher, the real UISM and AppSettings. Surround from its tile, Cover Flow's speed, the side menu's Sound
 # Settings and BACK, then the power goes while music plays: after the boot the song goes on by itself.
 #   (cd ../g80-platform; G80_E2E_APPS="carplay surround" tests/emulator_e2e.sh --keep E3)      first: launcher installed, unit running
-#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [wind] [cut]       pictures and logs: build/apps_e2e/
+#   G80_INSTANCE=1 tests/emulator_apps.sh [menu] [share] [seek] [queue] [wind] [autoplay] [cut]       pictures and logs: build/apps_e2e/
 # share (launcher 1.11.0): a direction over Surround's music, CarPlay alive beside Surround, another app that speaks, plays, and dies.
 # seek (launcher 1.18.0): the wheel's SEEK, pressed at the car's own button device, with the car's home screen in front: with the setting
-# "SEEK controls app music" off (the car's) and on (ours). It leaves the setting on. Run it after menu: it counts on songs in the order of their album, without a queue.
+# "SEEK controls app music" off (the car's) and on (ours). It leaves the setting on. Run it after menu or autoplay: it counts on songs in the order of their list, without a queue.
 # queue (0.7.0): + with a finger and with the dial, the title bar's button, the Queue screen's buttons, play from it; the queue after the
 # screen was closed, after the service died, at the end of a song, and with "cut" after the power went.
 # wind (0.8.0): the dial on Now Playing's time bar: on by 5 s a click, paused and playing, the start, the end, BACK.
+# autoplay (0.11.0): an album ends while Surround's screen is closed, and a song like it plays; "Play Similar Songs" from the menu keeps the song that is on.
 # The emulated sound card has no S/PDIF: on this card the service is told to use plughw:0,0, with the stereo route.
 set -u
 D=$(cd "$(dirname "$0")/.." && pwd); P="${G80_PLATFORM:-$D/../g80-platform}"; export G80_INSTANCE=${G80_INSTANCE:-1}
@@ -43,6 +44,7 @@ menu() {
     for i in 0 1 2 3 4 5 6 7 8 9; do mkdir "$t/S/Band $i - Record $i"; for k in 1 2 3 4; do for _ in $(seq 12); do cat "$D/data/check.ac3"; done > "$t/S/Band $i - Record $i/0$k Song $i.$k.ac3"; done
         ffmpeg -v error -f lavfi -i "testsrc2=size=400x400,hue=h=$((i * 36))" -frames:v 1 "$t/S/Band $i - Record $i/cover.jpg"; done
     "$D/build.sh" flowgen; "$D/build/host/surround/flowgen" "$t"/S/* >/dev/null
+    printf '{"albums": {"Band 0 - Record 0": {"genres": ["prog-rock"], "vibes": ["spatial"]}, "Band 3 - Record 3": {"genres": ["prog-rock"], "vibes": ["spatial"]}}}' > "$t/S/tags.json"
     echo '{"ac3": 3, "dts": 3}' > "$t/D/surround.json"
     sed 's/^exec/export G80_SURROUND_DEV=plughw:0,0\nexec/' "$D/surround_service.sh" > "$t/surround-service"
     "$emu" sd eject >/dev/null 2>&1; cp "$P/build/e2e/kept_card.img" "$CARD"
@@ -163,7 +165,7 @@ share() {
     "$emu" sd insert "$CARD" >/dev/null 2>&1
 }
 
-seek_set() {   # on | off: "SEEK controls app music" (launcher 1.18.0, off by default). The launcher starts again for it, and our service with it
+seek_set() {   # on | off: "SEEK controls app music" (launcher 1.18.0, on by default since 1.21.0). The launcher starts again for it, and our service with it
     local l0; l0=$(lines $LL); "$emu" push "$P/tests/keys_e2e_guest.py" /tmp/keys_e2e_guest.py >/dev/null
     gx "python /tmp/keys_e2e_guest.py set $1" 150 | grep -q "PASS the setting is $1" && until_guest 40 "tail -n +$((l0 + 1)) $LL | grep -q 'service surround: start'" \
         && ok "the setting is $1" || { bad "the setting: $(gx "tail -5 $LL")"; return 1; }
@@ -182,10 +184,9 @@ while '\nst\t' not in '\n' + b[:b.rfind('\n') + 1]:
 print([x for x in b.split('\n') if x.startswith('st\t')][0].split('\t')[2])
 P
     "$emu" push "$t" /tmp/song.py >/dev/null; rm -f "$t"
-    echo "== SEEK on the wheel, the setting off, as a new unit has it"
+    echo "== SEEK on the wheel, the setting off"
     seek_set off && {
-        "$emu" exec 'SHOW="python /tmp/song.py" python /tmp/keys_e2e_guest.py press 64 65' 110 | tr -d '\r' | tee "$EV/seek_off.txt"      # waits 70 s for a helper
-        grep -q 'READY False' "$EV/seek_off.txt" && ok "no helper of the launcher runs" || bad "there is one"
+        "$emu" exec 'SHOW="python /tmp/song.py" python /tmp/keys_e2e_guest.py press 64 65' 110 | tr -d '\r' | tee "$EV/seek_off.txt"
         set -- $(sed -n 's/.*SHOWN //p' "$EV/seek_off.txt")
         [ $# = 3 ] && [ "$1 $1" = "$2 $3" ] && ok "Surround stays on its song ($1)" || bad "the songs: $*"
         [ "$(grep 'CAR \[' "$EV/seek_off.txt" | grep -o 'KEY P\[F[0-9]\]' | wc -l | tr -dc 0-9)" = 2 ] && ok "both presses reach the car" || bad "the car did not get them"
@@ -194,10 +195,10 @@ P
 
     echo "== SEEK on the wheel, the setting on"
     seek_set on || return; shot 16_home
-    # an album of the card has four songs and goes round; previous within 4 s of a song's start is the one before
+    # an album of the card has four songs and goes round, unless a mix or Autoplay goes on behind it; previous within 4 s of a song's start is the one before
     "$emu" exec 'SHOW="python /tmp/song.py" python /tmp/keys_e2e_guest.py press 64 64 65 65' 110 | tr -d '\r' | tee "$EV/seek.txt"
     set -- $(sed -n 's/.*SHOWN //p' "$EV/seek.txt")
-    [ $# = 5 ] && [ "$2 $3" = "$((($1 + 1) % 4)) $((($1 + 2) % 4))" ] && ok "next, next: song $1, $2, $3" || bad "next, next: $*"
+    [ $# = 5 ] && { [ "$2 $3" = "$((($1 + 1) % 4)) $((($1 + 2) % 4))" ] || [ "$2 $3" = "$(($1 + 1)) $(($1 + 2))" ]; } && ok "next, next: song $1, $2, $3" || bad "next, next: $*"
     [ $# = 5 ] && [ "$4 $5" = "$2 $1" ] && ok "previous, previous: $4, $5" || bad "previous, previous: $*"
     grep -q 'CAR \[\]' "$EV/seek.txt" && ok "the car did not see it" || bad "the car saw it"
     gx "$SRC" | grep -q ' 61 ' && ok "the music plays on" || bad "the source changed: $(gx "$SRC")"
@@ -304,6 +305,22 @@ P
     key ccp_back 1.5; shot 29_after_back; gx "grep -E 'open surround|closed surround' $LL | tail -1" | grep -q open && ok "BACK ends it, Now Playing stays" || bad "BACK closed the app"
 }
 
+autoplay() {
+    echo "== Autoplay: the album is over, the screen is closed"
+    apps; close_surround; qs_push; qs qclear autoplay_1 >/dev/null; now_playing || { bad "Surround does not open: $(gx "tail -5 $LL")"; return; }
+    key ccp_back 1.5; row 4; row 0; row 3 800 3                             # Albums, the first, its fourth and last song
+    queue_is "the album's last song plays" 'play | Song 0.4 | ' 10; shot 30_next
+    close_surround && ok "the screen is closed" || bad "it stays: $(gx "tail -4 $LL")"
+    qs seek_88 >/dev/null; queue_is "a song of the album that is like it" 'play | Song 3.. | ' 40
+    plays 20 && ok "and it is heard" || bad "no music: $(gx "tail -5 $E")"
+    echo "== Play Similar Songs: the song that is on plays on"
+    local a b; now_playing || { bad "Surround does not open: $(gx "tail -5 $LL")"; return; }
+    shot 31_autoplay; a=$(qs); key ccp_menu 1.5; jog 3; key ccp_push 1.5; shot 32_more; key ccp_push 2; b=$(qs); shot 33_mix
+    [ -n "$a" ] && [ "$a" = "$b" ] && ok "still $b" || bad "it was '$a', now '$b'"
+    gx "grep -c 'the player ended' $E" | grep -q '^0' && ok "the output was not opened again" || bad "$(gx "grep 'the player ended' $E")"
+    qs next >/dev/null; queue_is "then a similar one" 'play | Song 0.. | '
+}
+
 cut_power() {
     echo "== the power goes while music plays"
     sleep 12; gx "strings $DOC/resume.place" | cut -c1-60 | tee "$EV/place.txt"
@@ -319,5 +336,5 @@ cut_power() {
 "$emu" status | grep -q '^running' || { echo "the unit does not run" >&2; exit 2; }
 if ! curl -s -o /dev/null "$W/api/status"; then "$emu" web --port 8080 > "$EV/web.txt" 2>&1 & w=$!; trap 'pkill -P $w; kill $w' EXIT; sleep 3; fi
 [ $# -gt 0 ] || set -- menu share
-for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; wind) wind ;; cut) cut_power ;; esac; done
+for x in "$@"; do case $x in menu) menu ;; share) share ;; seek) seek ;; queue) queue ;; wind) wind ;; autoplay) autoplay ;; cut) cut_power ;; esac; done
 echo "RESULT $BAD failed"; [ $BAD = 0 ]

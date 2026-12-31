@@ -1,6 +1,6 @@
 # Open
 
-- **Car, 0.11.0:** Suggestions, More Like This and Autoplay are tested on the computer only, with a stand-in for the amplifier. To hear in the car: is
+- **Car, 0.11.0:** Suggestions, More Like This and Autoplay work in the emulator (143 albums: 0.1 s for the index, 0.1 s for each mix). To hear in the car: is
   there a gap or a click where the album ends and Autoplay begins, and where "Play Similar Songs" puts a mix behind the song that is on?
 - Limits to judge by driving with it: a song counts as heard after 90 s or half of it, as passed over when skipped after 2 to 45 s (`HEARD_S`, `PASSED_S`
   in `surroundd.py`); how much that moves an album: `by_taste` in `sr_suggest.c`.
