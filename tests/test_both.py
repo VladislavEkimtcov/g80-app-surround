@@ -301,4 +301,4 @@ class Similar(Both):
 
 
 if __name__ == '__main__':
-    side_by_side(sys.modules['__main__'], lambda c: [c.__name__ + '.' + n for n in unittest.getTestCaseNames(c, 'test') if getattr(c, n)])
+    side_by_side(sys.modules['__main__'], lambda c: [c.__name__ + '.' + n for n in unittest.TestLoader().getTestCaseNames(c)])
