@@ -2,7 +2,7 @@
 
 - **Car, 0.9.0:** New in the main menu: the albums put on the card last come first (emulator: a FAT card with dates of its own; the limits, 20 albums and
   60 days beside the newest, are `SR_NEW_MAX` and `SR_NEW_DAYS` in `sr_lib.h`).
-- **Car, 0.8.0:** moving within a song with the dial. To look at: 5 s a click, 10 s after 4 fast clicks, 20 s after 12 (`seek_turn` in `surround.c`; fast:
+- **Car, 0.8.0:** moving within a song with the dial **works (owner, 2026-12-30)**. Not commented on: 5 s a click, 10 s after 4 fast clicks, 20 s after 12 (`seek_turn` in `surround.c`; fast:
   less than 160 ms between two), does the amplifier play on without a click after each move.
 - **Car, 0.4.0:** "SiriusXM" by voice over our music gets the sound; a cancelled command gives ours back; `sound_log.txt` on the card says what
   happened.
